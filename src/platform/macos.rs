@@ -9,7 +9,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSColor, NSColorSpace, NSFont, NSFontManager, NSFontTraitMask, NSScreen, NSView, NSWindowCollectionBehavior,
+    NSColor, NSColorSpace, NSEvent, NSFont, NSFontManager, NSFontTraitMask, NSScreen, NSView, NSWindowCollectionBehavior,
     NSWorkspace,
 };
 use objc2_core_graphics::{
@@ -56,6 +56,11 @@ pub fn raise_metal_layer(window: &Window) {
             }
         }
     }
+}
+
+/// Any mouse button held right now, anywhere on screen.
+pub fn mouse_buttons_down() -> bool {
+    NSEvent::pressedMouseButtons() != 0
 }
 
 /// CoreGraphics display number for a winit monitor.

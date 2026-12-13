@@ -66,6 +66,8 @@ pub struct Panel {
     in_bundle: bool,
     repaint_at: Option<Instant>,
     close: bool,
+    /// Lost focus to a click elsewhere: close once the mouse is up, unless a file got dropped.
+    closing: bool,
     /// Logical height the content wants; the window follows it.
     content_h: f32,
 }
@@ -123,6 +125,7 @@ impl Panel {
             in_bundle,
             repaint_at: None,
             close: false,
+            closing: false,
             content_h: 0.0,
         })
     }
@@ -157,6 +160,7 @@ impl Panel {
     }
 
     fn hide(&mut self) {
+        self.closing = false;
         self.window.set_visible(false);
         if let Some(p) = self.preview.take() {
             self.renderer.free_texture(&p.id);
@@ -178,7 +182,15 @@ impl Panel {
                 let size = self.window.inner_size();
                 self.config = gpu.configure(&self.surface, [size.width, size.height], true);
             }
-            WindowEvent::DroppedFile(path) => self.choose(path.clone()),
+            // Pressing in Finder to drag a file here also takes focus: wait for the button.
+            WindowEvent::Focused(focused) => {
+                self.closing = !focused;
+                self.window.request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.closing = false;
+                self.choose(path.clone());
+            }
             WindowEvent::CloseRequested => self.hide(),
             _ => {}
         }
@@ -199,6 +211,10 @@ impl Panel {
     }
 
     pub fn redraw(&mut self, gpu: &Gpu, monitors: &[MonitorInfo], store: &Store) -> Vec<Action> {
+        if self.closing && !platform::mouse_buttons_down() {
+            self.hide();
+            return vec![];
+        }
         if !self.selected.as_ref().is_some_and(|id| monitors.iter().any(|m| &m.id == id)) {
             self.selected = monitors.first().map(|m| m.id.clone());
         }
@@ -269,7 +285,9 @@ impl Panel {
             .filter(|d| *d < Duration::from_secs(60))
             .map(|d| now + d);
         let blink = now + Duration::from_millis(500);
-        self.repaint_at = [egui_due, preview_due, Some(blink)].into_iter().flatten().min();
+        // While closing, poll the mouse: the release happens in another app, so no event comes.
+        let closing = self.closing.then(|| now + Duration::from_millis(50));
+        self.repaint_at = [egui_due, preview_due, Some(blink), closing].into_iter().flatten().min();
         actions
     }
 
@@ -346,8 +364,8 @@ impl Panel {
         }
 
         let frame = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| {
-            // header (drag to move)
-            let header = ui.horizontal(|ui| {
+            // header
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("glyphpaper").size(17.0).strong());
                 let on = ((ui.input(|i| i.time) * 2.0) as u64).is_multiple_of(2);
                 ui.label(RichText::new(if on { "█" } else { " " }).size(17.0).color(accent));
@@ -357,9 +375,6 @@ impl Panel {
                     }
                 });
             });
-            if ui.interact(header.response.rect, ui.make_persistent_id("panel-drag"), Sense::drag()).drag_started() {
-                let _ = self.window.drag_window();
-            }
             ui.label(RichText::new("ascii wallpapers, live").small().weak());
             ui.add_space(10.0);
 
@@ -409,6 +424,8 @@ impl Panel {
                 if let Some(path) = rfd::FileDialog::new().add_filter("photos, videos, gifs", &exts).pick_file() {
                     self.choose(path);
                 }
+                // The dialog took focus; take it back so that doesn't count as a click elsewhere.
+                self.window.focus_window();
             }
 
             // file line
