@@ -6,8 +6,10 @@ use objc2_core_media::CMSampleBuffer;
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVMediaTypeVideo, AVURLAsset,
 };
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
+    CFBoolean, CFDictionary, CFNumber, CFString, CFType, CFURL, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
@@ -16,7 +18,8 @@ use objc2_core_graphics::{
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use objc2_image_io::{
@@ -26,6 +29,9 @@ use objc2_image_io::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
+
+/// Every GIF frame stays decoded in memory, so together they get at most this much.
+const GIF_BUDGET: usize = 256 << 20;
 
 /// All frames, longest side <= `max_side`, EXIF-rotated; GIF delays go in `time`.
 pub fn decode_image(path: &Path, max_side: u32) -> Result<Vec<Frame>, String> {
@@ -39,6 +45,13 @@ pub fn decode_image(path: &Path, max_side: u32) -> Result<Vec<Frame>, String> {
     if count == 0 {
         return Err(format!("couldn't read {name}"));
     }
+    // Only GIFs animate. Other formats hold extra images for other reasons (a HEIC's
+    // light/dark variants, TIFF pages), and cycling through those would flash.
+    // SAFETY: `source` is valid; the type is a read-only CFString.
+    let gif = unsafe { source.r#type() }.is_some_and(|t| t.to_string() == "com.compuserve.gif");
+    let count = if gif { count } else { 1 };
+    // Each frame is at most side² × 4 bytes; keep all of them within the budget.
+    let max_side = max_side.min(((GIF_BUDGET / count / 4) as f64).sqrt() as u32);
     let max = CFNumber::new_i32(max_side as i32);
     let thumb_opts = CFDictionary::<CFString, CFType>::from_slices(
         &[
@@ -54,7 +67,7 @@ pub fn decode_image(path: &Path, max_side: u32) -> Result<Vec<Frame>, String> {
         let image = unsafe { source.thumbnail_at_index(index, Some(thumb_opts.as_opaque())) }
             .ok_or_else(|| format!("couldn't decode {name}"))?;
         let mut frame = draw_rgba(&image).ok_or_else(|| format!("couldn't draw {name}"))?;
-        frame.time = if count > 1 { gif_delay(&source, index) } else { 0.0 };
+        frame.time = if gif { gif_delay(&source, index) } else { 0.0 };
         frames.push(frame);
     }
     Ok(frames)
@@ -97,11 +110,12 @@ fn draw_rgba(image: &CGImage) -> Option<Frame> {
     let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64));
     CGContext::draw_image(Some(&ctx), rect, Some(image));
     drop(ctx);
-    Some(Frame { width: w as u32, height: h as u32, bgra: false, data, time: 0.0 })
+    Some(Frame { width: w as u32, height: h as u32, bgra: false, turns: 0, data, time: 0.0 })
 }
 
 /// Decodes on its own thread, looping forever with ever-increasing `time`; stops when `rx` drops.
-pub fn spawn_video(path: &Path) -> Receiver<Frame> {
+/// Frames are scaled down to fit `max_side`.
+pub fn spawn_video(path: &Path, max_side: u32) -> Receiver<Frame> {
     let (tx, rx) = sync_channel(3);
     let path: PathBuf = path.to_owned();
     std::thread::Builder::new()
@@ -110,7 +124,7 @@ pub fn spawn_video(path: &Path) -> Receiver<Frame> {
             let mut offset = 0.0;
             loop {
                 // Each pass allocates a fresh asset + reader; drain them before the next loop.
-                match objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, &tx)) {
+                match objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, max_side, &tx)) {
                     Ok(Some(duration)) if duration > 0.0 => offset += duration,
                     Ok(_) => return, // receiver gone, or a zero-length file
                     Err(e) => {
@@ -128,6 +142,7 @@ pub fn spawn_video(path: &Path) -> Receiver<Frame> {
 fn decode_pass(
     path: &Path,
     offset: f64,
+    max_side: u32,
     tx: &std::sync::mpsc::SyncSender<Frame>,
 ) -> Result<Option<f64>, String> {
     let url = NSURL::from_file_path(path).ok_or("bad path")?;
@@ -140,10 +155,22 @@ fn decode_pass(
         let track = asset.tracksWithMediaType(video).firstObject().ok_or("no video track")?;
         let reader = AVAssetReader::assetReaderWithAsset_error(&asset)
             .map_err(|e| e.localizedDescription().to_string())?;
-        // The CFString key is toll-free bridged to NSString.
-        let key: &NSString = &*(kCVPixelBufferPixelFormatTypeKey as *const CFString).cast::<NSString>();
-        let bgra = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-        let settings = NSDictionary::from_slices(&[key], &[bgra.as_ref()]);
+        // CFString keys are toll-free bridged to NSString.
+        let key = |k: &'static CFString| -> &'static NSString { &*(k as *const CFString).cast::<NSString>() };
+        let mut keys = vec![key(kCVPixelBufferPixelFormatTypeKey)];
+        let mut values: Vec<Retained<NSNumber>> = vec![NSNumber::new_u32(kCVPixelFormatType_32BGRA)];
+        let size = track.naturalSize();
+        let longest = size.width.max(size.height);
+        if longest > max_side as f64 {
+            // The hardware decoder scales for free; the ASCII grid never needs more pixels.
+            let s = max_side as f64 / longest;
+            let even = |v: f64| NSNumber::new_u32(((v * s / 2.0).round() * 2.0).max(2.0) as u32);
+            keys.extend([key(kCVPixelBufferWidthKey), key(kCVPixelBufferHeightKey)]);
+            values.extend([even(size.width), even(size.height)]);
+        }
+        let values: Vec<&AnyObject> = values.iter().map(|v| v.as_ref()).collect();
+        let settings = NSDictionary::from_slices(&keys, &values);
+        let turns = quarter_turns(track.preferredTransform());
         let output =
             AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(&track, Some(&settings));
         output.setAlwaysCopiesSampleData(false);
@@ -160,7 +187,7 @@ fn decode_pass(
             // frames (IOSurface-backed, ~8 MB each at 1080p) are never freed on this thread.
             let step = objc2::rc::autoreleasepool(|_| {
                 let sample = output.copyNextSampleBuffer()?;
-                Some(copy_frame(&sample, offset))
+                Some(copy_frame(&sample, offset, turns))
             });
             match step {
                 None => break,
@@ -183,12 +210,17 @@ fn decode_pass(
     }
 }
 
+/// Clockwise quarter turns that show a video upright. Phones store portrait video sideways
+/// plus this display transform, and the track reader doesn't apply it.
+fn quarter_turns(t: CGAffineTransform) -> u8 {
+    (t.b.atan2(t.a).to_degrees() / 90.0).round().rem_euclid(4.0) as u8
+}
 
 /// Copy one decoded BGRA sample out of its pixel buffer.
 ///
 /// # Safety
 /// `sample` must come from an AVAssetReader output configured for 32BGRA.
-unsafe fn copy_frame(sample: &CMSampleBuffer, offset: f64) -> Option<Frame> {
+unsafe fn copy_frame(sample: &CMSampleBuffer, offset: f64, turns: u8) -> Option<Frame> {
     // SAFETY: the base address is read only between lock and unlock, row by row within
     // `bytesPerRow`, and the buffer is BGRA so each row holds at least `w * 4` bytes.
     unsafe {
@@ -208,6 +240,28 @@ unsafe fn copy_frame(sample: &CMSampleBuffer, offset: f64) -> Option<Frame> {
             }
         }
         CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly);
-        (data.len() == w * h * 4).then_some(Frame { width: w as u32, height: h as u32, bgra: true, data, time: offset + pts })
+        let (width, height) = (w as u32, h as u32);
+        (data.len() == w * h * 4).then_some(Frame { width, height, bgra: true, turns, data, time: offset + pts })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_gifs_animate() {
+        // macOS's own light/dark wallpaper holds two images; showing both in turn would flash.
+        let frames = decode_image(Path::new("/System/Library/Desktop Pictures/Sonoma.heic"), 256).unwrap();
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn rotation_tag_becomes_clockwise_quarter_turns() {
+        let t = |a: f64, b: f64| CGAffineTransform { a, b, c: -b, d: a, tx: 0.0, ty: 0.0 };
+        assert_eq!(quarter_turns(t(1.0, 0.0)), 0);
+        assert_eq!(quarter_turns(t(0.0, 1.0)), 1); // iPhone held upright
+        assert_eq!(quarter_turns(t(-1.0, 0.0)), 2);
+        assert_eq!(quarter_turns(t(0.0, -1.0)), 3);
     }
 }

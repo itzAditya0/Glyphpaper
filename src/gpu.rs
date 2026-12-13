@@ -118,11 +118,8 @@ impl Gpu {
         config: &wgpu::SurfaceConfiguration,
     ) -> Option<wgpu::SurfaceTexture> {
         match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                surface.configure(&self.device, config);
-                Some(t)
-            }
+            // Reconfiguring while holding `t` would be an error; Outdated comes next frame anyway.
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 surface.configure(&self.device, config);
                 None
@@ -235,7 +232,9 @@ struct Uniforms {
     seed: u32,
     prompt_len: u32,
     transitioning: u32,
-    _pad: [u32; 2],
+    /// Clockwise quarter turns of the source (rotated video).
+    turns: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +255,8 @@ pub struct Ascii {
     cells: wgpu::Texture,
     old: wgpu::Texture,
     source: Option<wgpu::Texture>,
+    /// `Frame::turns` of `source`.
+    turns: u32,
     glyphs: wgpu::Buffer,
     uniforms: wgpu::Buffer,
     prompt_len: u32,
@@ -283,6 +284,7 @@ impl Ascii {
             cells: gpu.texture("cells", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             old: gpu.texture("old", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             source: None,
+            turns: 0,
             glyphs: buffer("glyphs", ((RAMP_LEN + MAX_PROMPT) * 4) as u64, wgpu::BufferUsages::STORAGE),
             uniforms: buffer("uniforms", size_of::<Uniforms>() as u64, wgpu::BufferUsages::UNIFORM),
             prompt_len: 0,
@@ -358,6 +360,7 @@ impl Ascii {
 
     pub fn upload(&mut self, gpu: &Gpu, frame: &Frame) {
         self.source = Some(Self::source_texture(gpu, frame, self.source.as_ref()));
+        self.turns = frame.turns.into();
         self.cells_dirty = true;
     }
 
@@ -373,7 +376,7 @@ impl Ascii {
     pub fn old_from_frame(&mut self, gpu: &Gpu, frame: &Frame) {
         let src = Self::source_texture(gpu, frame, None);
         self.old = gpu.texture("old", self.grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
-        let u = self.uniforms_for([frame.width, frame.height], None);
+        let u = self.uniforms_for([frame.width, frame.height], frame.turns.into(), None);
         gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         self.encode_cells(gpu, &mut enc, &src, &self.old);
@@ -392,8 +395,10 @@ impl Ascii {
         }
     }
 
-    fn uniforms_for(&self, src: [u32; 2], t: Option<Transition>) -> Uniforms {
-        let (uv_scale, uv_offset) = uv_transform(src, self.size, self.settings.fit);
+    fn uniforms_for(&self, src: [u32; 2], turns: u32, t: Option<Transition>) -> Uniforms {
+        // Fill/fit by the upright shape: a quarter turn swaps width and height.
+        let upright = if turns % 2 == 1 { [src[1], src[0]] } else { src };
+        let (uv_scale, uv_offset) = uv_transform(upright, self.size, self.settings.fit);
         Uniforms {
             surface: [self.size[0] as f32, self.size[1] as f32],
             cell: [self.cell[0] as f32, self.cell[1] as f32],
@@ -402,13 +407,15 @@ impl Ascii {
             uv_offset,
             contrast: self.settings.contrast,
             brightness: self.settings.brightness,
-            time: self.born.elapsed().as_secs_f32(),
+            // Wrapped: an f32 of seconds since launch gets too coarse for 20 Hz after ~6 days.
+            time: (self.born.elapsed().as_secs_f64() % 3600.0) as f32,
             progress: t.map_or(1.0, |t| t.progress),
             kind: t.map_or(0, |t| t.kind),
             seed: t.map_or(0, |t| t.seed),
             prompt_len: self.prompt_len,
             transitioning: t.is_some() as u32,
-            _pad: [0; 2],
+            turns,
+            _pad: 0,
         }
     }
 
@@ -431,7 +438,7 @@ impl Ascii {
 
     pub fn render(&mut self, gpu: &Gpu, target: &wgpu::TextureView, format: wgpu::TextureFormat, t: Option<Transition>) {
         let src_size = self.source.as_ref().map_or([1, 1], |s| [s.width(), s.height()]);
-        gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(src_size, t)));
+        gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(src_size, self.turns, t)));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         if std::mem::take(&mut self.cells_dirty)
             && let Some(src) = &self.source
@@ -522,7 +529,7 @@ mod tests {
         // Left half black, right half red.
         let (w, h) = (64u32, 64u32);
         let data = (0..w * h).flat_map(|i| if i % w < w / 2 { [0, 0, 0, 255] } else { [255, 0, 0, 255] }).collect();
-        ascii.upload(&gpu, &Frame { width: w, height: h, bgra: false, data, time: 0.0 });
+        ascii.upload(&gpu, &Frame { width: w, height: h, bgra: false, turns: 0, data, time: 0.0 });
         let out = ascii.export(&gpu);
         let px = |x: u32, y: u32| &out[((y * 320 + x) * 4) as usize..][..3];
         let (left_ink, right_red): (u32, u32) = (0..200).fold((0, 0), |(l, r), y| {
@@ -532,5 +539,21 @@ mod tests {
         });
         assert_eq!(left_ink, 0, "black source = blank cells");
         assert!(right_red > 500, "red source = red glyphs, got {right_red} red px");
+    }
+
+    #[test]
+    fn quarter_turn_rotates_the_source_clockwise() {
+        let gpu = Gpu::new();
+        let mut ascii = Ascii::new(&gpu, &Settings::default(), [320, 200], 1.0).unwrap();
+        // Stored sideways: left half red. One clockwise turn puts that half on top.
+        let (w, h) = (64u32, 64u32);
+        let data = (0..w * h).flat_map(|i| if i % w < w / 2 { [255, 0, 0, 255] } else { [0, 0, 0, 255] }).collect();
+        ascii.upload(&gpu, &Frame { width: w, height: h, bgra: false, turns: 1, data, time: 0.0 });
+        let out = ascii.export(&gpu);
+        let red_rows = |rows: std::ops::Range<u32>| {
+            rows.flat_map(|y| (0..320).map(move |x| (x, y))).filter(|&(x, y)| out[((y * 320 + x) * 4) as usize] > 128).count()
+        };
+        assert!(red_rows(10..90) > 500, "top half shows the red side");
+        assert_eq!(red_rows(110..200), 0, "bottom half shows the black side");
     }
 }

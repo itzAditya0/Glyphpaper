@@ -93,13 +93,13 @@ impl App {
             let Some(media) = entry.media.clone() else { continue };
             let settings = entry.settings.clone();
             // No transition on restore: the real wallpaper already shows this picture.
-            match media::Player::open(&media).and_then(|p| Screen::new(el, &self.gpu, monitor, &settings, p)) {
+            match media::Player::open(&media, media::MAX_SIDE).and_then(|p| Screen::new(el, &self.gpu, monitor, &settings, p)) {
                 Ok(screen) => self.screens.push(screen),
                 Err(e) => {
                     // Don't retry a broken file every poll; the still stays as the real wallpaper.
-                    eprintln!("glyphpaper: couldn't restore {id}: {e}");
                     self.store.entry(id).media = None;
                     self.store.save();
+                    self.report(format!("couldn't bring back the live wallpaper: {e}"));
                 }
             }
         }
@@ -111,7 +111,7 @@ impl App {
             .find(|(m, _)| m == id)
             .ok_or("that display is no longer connected")?;
         let media = self.store.import_media(id, path)?;
-        let player = media::Player::open(&media).inspect_err(|_| self.store.remove_owned(Some(&media)))?;
+        let player = media::Player::open(&media, media::MAX_SIDE).inspect_err(|_| self.store.remove_owned(Some(&media)))?;
         let settings = self.store.settings(id);
         let label = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
 
@@ -152,30 +152,20 @@ impl App {
     fn stop(&mut self, id: &str) -> Result<(), String> {
         let native = self.screens.iter().find(|s| s.id == id).map(|s| s.native);
         self.screens.retain(|s| s.id != id);
-        let entry = self.store.entry(id).clone();
-        self.store.remove_owned(entry.media.as_deref());
-        self.store.entry(id).media = None;
-        // Their own file if it's still there, else our copy of it.
-        let target = [&entry.original_wallpaper, &entry.original_copy].into_iter().flatten().find(|p| p.exists());
-        let result = match (native, target) {
-            (None, _) => Ok(None),
-            (Some(_), None) if entry.original_wallpaper.is_none() => Ok(None),
-            (Some(_), None) => Err("its file is gone".to_owned()),
-            (Some(native), Some(t)) => platform::set_wallpaper(native, t).map(|_| Some(t.clone())),
+        let media = self.store.entry(id).media.take();
+        self.store.remove_owned(media.as_deref());
+        let result = match native {
+            // Not live on this screen, so macOS already shows something else.
+            None => Ok(()),
+            Some(native) => self.store.restore_target(id).and_then(|target| {
+                let Some(target) = target else { return Ok(()) };
+                platform::set_wallpaper(native, &target)?;
+                self.store.finish_restore(id, &target);
+                Ok(())
+            }),
         };
-        if let Ok(Some(restored)) = &result {
-            let e = self.store.entry(id);
-            e.original_wallpaper = None;
-            let still = e.still.take();
-            // macOS now points at whichever file we restored, so that one stays.
-            let copy = e.original_copy.take_if(|c| c != restored);
-            self.store.remove_owned(still.as_deref());
-            self.store.remove_owned(copy.as_deref());
-        }
         self.store.save();
-        result
-            .map(|_| ())
-            .map_err(|e| format!("couldn't put back your old wallpaper ({e}); pick one in System Settings"))
+        result.map_err(|e| format!("couldn't put back your old wallpaper ({e}); pick one in System Settings"))
     }
 
     /// Write the finished frame as a PNG and make it the real macOS wallpaper.
@@ -188,14 +178,22 @@ impl App {
         let path = self.store.new_still_path(&screen.id);
         let result = store::write_png(&path, w, h, &rgba).and_then(|_| platform::set_wallpaper(screen.native, &path));
         if let Err(e) = result {
-            eprintln!("glyphpaper: couldn't set still: {e}");
             self.store.remove_owned(Some(&path));
+            self.report(format!("couldn't update the lock-screen picture: {e}"));
             return;
         }
         let id = screen.id.clone();
         let old = self.store.entry(&id).still.replace(path);
         self.store.remove_owned(old.as_deref());
         self.store.save();
+    }
+
+    /// Errors go to the panel: a menu-bar app has no visible stderr.
+    fn report(&mut self, e: String) {
+        match &mut self.panel {
+            Some(p) => p.error = Some(e),
+            None => eprintln!("glyphpaper: {e}"),
+        }
     }
 
     fn handle(&mut self, el: &ActiveEventLoop, actions: Vec<Action>) {
@@ -221,8 +219,8 @@ impl App {
                     Ok(())
                 }
             };
-            if let (Err(e), Some(p)) = (result, &mut self.panel) {
-                p.error = Some(e);
+            if let Err(e) = result {
+                self.report(e);
             }
         }
     }

@@ -124,6 +124,25 @@ impl Store {
         self.owns(path) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("still-"))
     }
 
+    /// What Stop gives back to macOS: their own file if it's still there, else our copy of it.
+    /// `Ok(None)` when we never replaced anything.
+    pub fn restore_target(&self, id: &str) -> Result<Option<PathBuf>, String> {
+        let Some(e) = self.screens.get(id).filter(|e| e.original_wallpaper.is_some()) else { return Ok(None) };
+        let found = [&e.original_wallpaper, &e.original_copy].into_iter().flatten().find(|p| p.exists());
+        found.cloned().map(Some).ok_or_else(|| "its file is gone".to_owned())
+    }
+
+    /// macOS shows `restored` again: forget the takeover and delete what's no longer used.
+    pub fn finish_restore(&mut self, id: &str, restored: &Path) {
+        let e = self.entry(id);
+        e.original_wallpaper = None;
+        let still = e.still.take();
+        // macOS now points at whichever file we restored, so that one stays.
+        let copy = e.original_copy.take_if(|c| c != restored);
+        self.remove_owned(still.as_deref());
+        self.remove_owned(copy.as_deref());
+    }
+
     /// Copy the wallpaper we're replacing into our folder; None if there's nothing to copy.
     pub fn copy_original(&self, id: &str, src: &Path) -> Option<PathBuf> {
         // System pictures don't move, and our own copy is already safe.
@@ -182,6 +201,41 @@ mod tests {
         // Old configs missing new fields still load.
         fs::write(dir.join("config.json"), r#"{"abc":{"media":null}}"#).unwrap();
         assert_eq!(Store::load(dir.clone()).settings("abc"), Settings::default());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stop_restores_their_file_else_our_copy() {
+        let dir = std::env::temp_dir().join(format!("glyphpaper-stop-{}", stamp()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::load(dir.clone());
+        let theirs = dir.with_extension("theirs.png"); // outside our folder
+        let (copy, still, gone) = (dir.join("original-a.png"), dir.join("still-a.png"), dir.join("gone.png"));
+        for f in [&theirs, &copy, &still] {
+            fs::write(f, b"x").unwrap();
+        }
+        let e = store.entry("a");
+        (e.original_wallpaper, e.original_copy, e.still) = (Some(theirs.clone()), Some(copy.clone()), Some(still.clone()));
+
+        // Their file is there: give it back; our copy and still are no longer needed.
+        assert_eq!(store.restore_target("a"), Ok(Some(theirs.clone())));
+        store.finish_restore("a", &theirs);
+        assert!(theirs.exists() && !copy.exists() && !still.exists());
+        assert_eq!(store.restore_target("a"), Ok(None));
+
+        // Their file moved: give back our copy, and keep it because macOS now shows it.
+        fs::write(&copy, b"x").unwrap();
+        let e = store.entry("a");
+        (e.original_wallpaper, e.original_copy) = (Some(gone.clone()), Some(copy.clone()));
+        assert_eq!(store.restore_target("a"), Ok(Some(copy.clone())));
+        store.finish_restore("a", &copy);
+        assert!(copy.exists());
+
+        // Both gone: Stop has to say so.
+        let e = store.entry("a");
+        (e.original_wallpaper, e.original_copy) = (Some(gone), None);
+        assert!(store.restore_target("a").is_err());
+        let _ = fs::remove_file(theirs);
         let _ = fs::remove_dir_all(dir);
     }
 }

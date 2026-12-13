@@ -6,7 +6,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// The ASCII grid samples ~4 px per cell, so this covers a 6K display and bounds memory.
-const MAX_SIDE: u32 = 2048;
+pub const MAX_SIDE: u32 = 2048;
+/// Video pays per frame: 1280 px still gives ~4 samples per cell at the default 10 pt.
+const VIDEO_SIDE: u32 = 1280;
 
 /// One decoded picture. `time` = presentation time (video) or display duration (GIF), seconds.
 pub struct Frame {
@@ -14,6 +16,8 @@ pub struct Frame {
     pub height: u32,
     /// Channel order of `data`: BGRA (video) or RGBA (images).
     pub bgra: bool,
+    /// Clockwise quarter turns to show it upright (video rotation tag; images come upright).
+    pub turns: u8,
     pub data: Vec<u8>,
     pub time: f64,
 }
@@ -61,13 +65,14 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// Opens `path`, decoding at most `max_side` px on the longest side.
+    pub fn open(path: &Path, max_side: u32) -> Result<Self, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if !is_supported(path) {
             return Err(format!("unsupported file type: {name}"));
         }
         let source = if VIDEO_EXTS.contains(&ext(path).as_str()) {
-            let rx = platform::spawn_video(path);
+            let rx = platform::spawn_video(path, max_side.min(VIDEO_SIDE));
             let shown = match rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(f) => f,
                 Err(RecvTimeoutError::Timeout) => return Err(format!("{name} took too long to decode")),
@@ -75,7 +80,7 @@ impl Player {
             };
             Source::Video { rx, shown, next: None }
         } else {
-            let mut frames = platform::decode_image(path, MAX_SIDE)?;
+            let mut frames = platform::decode_image(path, max_side)?;
             if frames.len() == 1 {
                 Source::Still { frame: frames.remove(0) }
             } else {
@@ -198,7 +203,7 @@ mod tests {
     use super::*;
 
     fn frame(time: f64) -> Frame {
-        Frame { width: 1, height: 1, bgra: false, data: vec![0; 4], time }
+        Frame { width: 1, height: 1, bgra: false, turns: 0, data: vec![0; 4], time }
     }
 
     #[test]

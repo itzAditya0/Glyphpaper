@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 380.0;
 const MARGIN: f32 = 18.0;
+/// The preview is ~340 pt wide; decoding more than this would be wasted.
+const PREVIEW_SIDE: u32 = 640;
 
 pub struct MonitorInfo {
     pub id: String,
@@ -288,7 +290,7 @@ impl Panel {
             if let Some(p) = self.preview.take() {
                 self.renderer.free_texture(&p.id);
             }
-            let made = Player::open(path).and_then(|player| {
+            let made = Player::open(path, PREVIEW_SIDE).and_then(|player| {
                 let ascii = Ascii::new(gpu, settings, size, scale)?;
                 let texture = gpu.texture(
                     "preview",
