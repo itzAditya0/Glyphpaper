@@ -1,0 +1,158 @@
+//! Per-screen config + the app's own copies of media and wallpaper stills.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub font: String,
+    /// Points; the wallpaper uses `font_size * scale_factor` pixels per em.
+    pub font_size: f32,
+    pub contrast: f32,
+    pub brightness: f32,
+    pub transition_secs: f32,
+    /// Letterbox instead of crop.
+    pub fit: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font: "Menlo".into(),
+            font_size: 10.0,
+            contrast: 1.0,
+            brightness: 0.0,
+            transition_secs: 2.5,
+            fit: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Entry {
+    /// Our copy of the user's file; None = Glyphpaper is off on this screen.
+    pub media: Option<PathBuf>,
+    pub settings: Settings,
+    /// What macOS showed before we first took over, for Stop.
+    pub original_wallpaper: Option<PathBuf>,
+    /// The still we last set as the real wallpaper.
+    pub still: Option<PathBuf>,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    pub screens: BTreeMap<String, Entry>,
+}
+
+fn stamp() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+impl Store {
+    pub fn default_dir() -> PathBuf {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        home.join("Library/Application Support/Glyphpaper")
+    }
+
+    pub fn load(dir: PathBuf) -> Self {
+        let screens = fs::read(dir.join("config.json"))
+            .ok()
+            .and_then(|bytes| match serde_json::from_slice(&bytes) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("glyphpaper: ignoring unreadable config: {e}");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        Self { dir, screens }
+    }
+
+    pub fn save(&self) {
+        let tmp = self.dir.join("config.json.tmp");
+        let result = fs::create_dir_all(&self.dir)
+            .and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(&self.screens).unwrap()))
+            // rename is atomic, so a crash mid-write never leaves half a config.
+            .and_then(|_| fs::rename(&tmp, self.dir.join("config.json")));
+        if let Err(e) = result {
+            eprintln!("glyphpaper: couldn't save config: {e}");
+        }
+    }
+
+    pub fn entry(&mut self, id: &str) -> &mut Entry {
+        self.screens.entry(id.to_owned()).or_default()
+    }
+
+    pub fn settings(&self, id: &str) -> Settings {
+        self.screens.get(id).map(|e| e.settings.clone()).unwrap_or_default()
+    }
+
+    /// Only files under our own folder are ever deleted.
+    pub fn owns(&self, path: &Path) -> bool {
+        path.starts_with(&self.dir)
+    }
+
+    pub fn remove_owned(&self, path: Option<&Path>) {
+        if let Some(p) = path.filter(|p| self.owns(p)) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// Copy a user's file into our folder so the wallpaper survives them moving it.
+    pub fn import_media(&self, id: &str, src: &Path) -> Result<PathBuf, String> {
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+        let dest = self.dir.join("media").join(format!("{id}-{}.{ext}", stamp()));
+        fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::copy(src, &dest).map_err(|e| format!("couldn't copy file: {e}"))?;
+        Ok(dest)
+    }
+
+    /// Unique per call: macOS caches wallpapers by URL and ignores a rewritten file.
+    pub fn new_still_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("still-{id}-{}.png", stamp()))
+    }
+}
+
+pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let file = fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trips_and_only_owned_files_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("glyphpaper-test-{}", stamp()));
+        let mut store = Store::load(dir.clone());
+        let e = store.entry("abc");
+        e.media = Some(dir.join("media/abc.png"));
+        e.settings.fit = true;
+        e.original_wallpaper = Some("/System/Library/Desktop Pictures/x.heic".into());
+        store.save();
+
+        let loaded = Store::load(dir.clone());
+        assert_eq!(loaded.screens, store.screens);
+        assert!(loaded.owns(&dir.join("still-x.png")));
+        assert!(!loaded.owns(Path::new("/System/Library/Desktop Pictures/x.heic")));
+
+        // Old configs missing new fields still load.
+        fs::write(dir.join("config.json"), r#"{"abc":{"media":null}}"#).unwrap();
+        assert_eq!(Store::load(dir.clone()).settings("abc"), Settings::default());
+        let _ = fs::remove_dir_all(dir);
+    }
+}

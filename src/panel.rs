@@ -1,0 +1,622 @@
+//! The menu-bar panel: egui on frosted glass, styled like a terminal.
+
+use crate::gpu::{Ascii, Gpu, OFFSCREEN_FORMAT, SURFACE_FORMAT};
+use crate::media::{self, Player};
+use crate::platform;
+use crate::store::{Settings, Store};
+use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, RichText, Sense, Stroke, TextStyle, vec2};
+use egui_wgpu::wgpu;
+use egui_winit::winit::dpi::{LogicalSize, PhysicalPosition};
+use egui_winit::winit::event::WindowEvent;
+use egui_winit::winit::event_loop::ActiveEventLoop;
+use egui_winit::winit::window::{Window, WindowId, WindowLevel};
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+const WIDTH: f32 = 380.0;
+const MARGIN: f32 = 18.0;
+
+pub struct MonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub live: bool,
+    /// Physical pixels.
+    pub size: [u32; 2],
+    pub scale: f32,
+}
+
+pub enum Action {
+    Set { id: String, path: PathBuf },
+    Stop(String),
+    Settings { id: String, settings: Settings },
+    Login(bool),
+    Quit,
+}
+
+struct Preview {
+    path: PathBuf,
+    settings: Settings,
+    size: [u32; 2],
+    player: Player,
+    ascii: Ascii,
+    texture: wgpu::Texture,
+    id: egui::TextureId,
+    dirty: bool,
+}
+
+pub struct Panel {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    ctx: egui::Context,
+    state: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+    accent: Color32,
+    selected: Option<String>,
+    pub pending: HashMap<String, PathBuf>,
+    pub error: Option<String>,
+    preview: Option<Preview>,
+    fonts: Vec<String>,
+    fonts_rx: Option<mpsc::Receiver<Vec<String>>>,
+    login: bool,
+    in_bundle: bool,
+    repaint_at: Option<Instant>,
+    close: bool,
+    /// Logical height the content wants; the window follows it.
+    content_h: f32,
+}
+
+impl Panel {
+    pub fn new(el: &ActiveEventLoop, gpu: &Gpu) -> Result<Self, String> {
+        let attrs = Window::default_attributes()
+            .with_title("Glyphpaper")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_inner_size(LogicalSize::new(WIDTH, 640.0));
+        let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        // No-op off macOS; if the blur is unavailable the panel just renders on dark glass-less black.
+        let _ = window_vibrancy::apply_vibrancy(
+            &*window,
+            window_vibrancy::NSVisualEffectMaterial::HudWindow,
+            Some(window_vibrancy::NSVisualEffectState::Active),
+            Some(14.0),
+        );
+        let surface = gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        platform::raise_metal_layer(&window);
+        let size = window.inner_size();
+        let config = gpu.configure(&surface, [size.width, size.height], true);
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let state = egui_winit::State::new(
+            ctx.clone(),
+            egui::ViewportId::ROOT,
+            &*window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, SURFACE_FORMAT, Default::default());
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::atlas::monospace_families());
+        });
+        let in_bundle = std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
+        Ok(Self {
+            window,
+            surface,
+            config,
+            ctx,
+            state,
+            renderer,
+            accent: Color32::from_rgb(10, 132, 255),
+            selected: None,
+            pending: HashMap::new(),
+            error: None,
+            preview: None,
+            fonts: vec![],
+            fonts_rx: Some(rx),
+            login: false,
+            in_bundle,
+            repaint_at: None,
+            close: false,
+            content_h: 0.0,
+        })
+    }
+
+    pub fn window_id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    fn visible(&self) -> bool {
+        self.window.is_visible().unwrap_or(false)
+    }
+
+    /// Open under the tray icon (or wherever the window is when there's no anchor), or close.
+    pub fn toggle(&mut self, anchor: Option<tray_icon::Rect>) {
+        if self.visible() {
+            self.hide();
+            return;
+        }
+        let [r, g, b] = platform::accent_color();
+        self.accent = Color32::from_rgb(r, g, b);
+        apply_theme(&self.ctx, self.accent);
+        self.login = platform::login_item_enabled();
+        if let Some(rect) = anchor {
+            let w = self.window.outer_size().width as f64;
+            let x = rect.position.x + rect.size.width as f64 / 2.0 - w / 2.0;
+            let y = rect.position.y + rect.size.height as f64 + 6.0;
+            self.window.set_outer_position(PhysicalPosition::new(x.max(8.0), y));
+        }
+        self.window.set_visible(true);
+        self.window.focus_window();
+        self.window.request_redraw();
+    }
+
+    fn hide(&mut self) {
+        self.window.set_visible(false);
+        if let Some(p) = self.preview.take() {
+            self.renderer.free_texture(&p.id);
+        }
+    }
+
+    pub fn next_repaint(&self) -> Option<Instant> {
+        self.repaint_at.filter(|_| self.visible())
+    }
+
+    pub fn request_redraw(&self) {
+        self.window.request_redraw();
+    }
+
+    pub fn on_event(&mut self, gpu: &Gpu, event: &WindowEvent) {
+        let response = self.state.on_window_event(&self.window, event);
+        match event {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let size = self.window.inner_size();
+                self.config = gpu.configure(&self.surface, [size.width, size.height], true);
+            }
+            WindowEvent::DroppedFile(path) => self.choose(path.clone()),
+            WindowEvent::CloseRequested => self.hide(),
+            _ => {}
+        }
+        if response.repaint {
+            self.window.request_redraw();
+        }
+    }
+
+    fn choose(&mut self, path: PathBuf) {
+        let Some(id) = self.selected.clone() else { return };
+        if media::is_supported(&path) {
+            self.pending.insert(id, path);
+            self.error = None;
+        } else {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.error = Some(format!("can't use {name}: pick a photo, video or gif"));
+        }
+    }
+
+    pub fn redraw(&mut self, gpu: &Gpu, monitors: &[MonitorInfo], store: &Store) -> Vec<Action> {
+        if let Some(fonts) = self.fonts_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.fonts = fonts;
+            self.fonts_rx = None;
+        }
+        if !self.selected.as_ref().is_some_and(|id| monitors.iter().any(|m| &m.id == id)) {
+            self.selected = monitors.first().map(|m| m.id.clone());
+        }
+        let monitor = monitors.iter().find(|m| Some(&m.id) == self.selected.as_ref());
+        let ppp = self.window.scale_factor() as f32;
+        let mut preview_due = None;
+        if let Some(m) = monitor {
+            let path = self.pending.get(&m.id).cloned().or_else(|| store.screens.get(&m.id)?.media.clone());
+            preview_due = self.sync_preview(gpu, path.as_deref(), &store.settings(&m.id), m, ppp);
+        }
+
+        let mut actions = vec![];
+        let raw = self.state.take_egui_input(&self.window);
+        let ctx = self.ctx.clone();
+        let output = ctx.run_ui(raw, |ui| self.ui(ui, monitors, store, &mut actions));
+        self.state.handle_platform_output(&self.window, output.platform_output);
+
+        let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                self.renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+        }
+        if let Some(frame) = gpu.acquire(&self.surface, &self.config) {
+            let view = frame.texture.create_view(&Default::default());
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [self.config.width, self.config.height],
+                pixels_per_point: output.pixels_per_point,
+            };
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let extra = self.renderer.update_buffers(&gpu.device, &gpu.queue, &mut enc, &jobs, &screen);
+            {
+                let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("panel"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                self.renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+            }
+            gpu.queue.submit(extra.into_iter().chain([enc.finish()]));
+            gpu.queue.present(frame);
+        }
+        for id in &output.textures_delta.free {
+            self.renderer.free_texture(id);
+        }
+        if std::mem::take(&mut self.close) {
+            self.hide();
+        }
+        let height = self.window.inner_size().to_logical::<f32>(self.window.scale_factor()).height;
+        if (self.content_h - height).abs() > 1.0 {
+            let _ = self.window.request_inner_size(LogicalSize::new(WIDTH, self.content_h));
+            self.window.request_redraw();
+        }
+
+        let now = Instant::now();
+        let egui_due = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .filter(|d| *d < Duration::from_secs(60))
+            .map(|d| now + d);
+        let blink = now + Duration::from_millis(500);
+        let font_load = self.fonts_rx.as_ref().map(|_| now + Duration::from_millis(200));
+        self.repaint_at = [egui_due, preview_due, Some(blink), font_load].into_iter().flatten().min();
+        actions
+    }
+
+    /// Keep the preview showing `path` with `settings`; returns when it next needs a frame.
+    fn sync_preview(&mut self, gpu: &Gpu, path: Option<&Path>, settings: &Settings, m: &MonitorInfo, ppp: f32) -> Option<Instant> {
+        let Some(path) = path else {
+            if let Some(p) = self.preview.take() {
+                self.renderer.free_texture(&p.id);
+            }
+            return None;
+        };
+        let w = ((WIDTH - MARGIN * 2.0) * ppp) as u32;
+        let size = [w, (w as f32 * m.size[1] as f32 / m.size[0] as f32).round() as u32];
+        // Same characters-per-screen as the real wallpaper, just smaller.
+        let scale = m.scale * w as f32 / m.size[0] as f32;
+        let reuse = self.preview.as_ref().is_some_and(|p| p.path == path && p.size == size);
+        if !reuse {
+            if let Some(p) = self.preview.take() {
+                self.renderer.free_texture(&p.id);
+            }
+            let made = Player::open(path).and_then(|player| {
+                let ascii = Ascii::new(gpu, settings, size, scale)?;
+                let texture = gpu.texture(
+                    "preview",
+                    size,
+                    OFFSCREEN_FORMAT,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                );
+                let view = texture.create_view(&Default::default());
+                let id = self.renderer.register_native_texture(&gpu.device, &view, wgpu::FilterMode::Linear);
+                Ok(Preview { path: path.to_owned(), settings: settings.clone(), size, player, ascii, texture, id, dirty: true })
+            });
+            match made {
+                Ok(p) => self.preview = Some(p),
+                Err(e) => {
+                    self.error = Some(e);
+                    self.pending.retain(|_, p| p != path);
+                    return None;
+                }
+            }
+        }
+        let p = self.preview.as_mut()?;
+        if p.settings != *settings {
+            if let Err(e) = p.ascii.configure(gpu, settings, size, scale) {
+                self.error = Some(e);
+            }
+            p.settings = settings.clone();
+            p.dirty = true;
+        }
+        if let Some(frame) = p.player.poll() {
+            p.ascii.upload(gpu, frame);
+            p.dirty = true;
+        }
+        if std::mem::take(&mut p.dirty) {
+            let view = p.texture.create_view(&Default::default());
+            p.ascii.render(gpu, &view, OFFSCREEN_FORMAT, None);
+        }
+        p.player.next_deadline()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, monitors: &[MonitorInfo], store: &Store, actions: &mut Vec<Action>) {
+        let accent = self.accent;
+        let full = ui.max_rect();
+        // A light tint over the blur keeps text readable on bright wallpapers.
+        ui.painter().rect(
+            full.shrink(0.5),
+            14.0,
+            Color32::from_black_alpha(90),
+            Stroke::new(1.0, Color32::from_white_alpha(28)),
+            egui::StrokeKind::Inside,
+        );
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.close = true;
+        }
+
+        let frame = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| {
+            // header (drag to move)
+            let header = ui.horizontal(|ui| {
+                ui.label(RichText::new("glyphpaper").size(17.0).strong());
+                let on = ((ui.input(|i| i.time) * 2.0) as u64).is_multiple_of(2);
+                ui.label(RichText::new(if on { "█" } else { " " }).size(17.0).color(accent));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("×").size(16.0)).frame(false)).clicked() {
+                        self.close = true;
+                    }
+                });
+            });
+            if ui.interact(header.response.rect, ui.make_persistent_id("panel-drag"), Sense::drag()).drag_started() {
+                let _ = self.window.drag_window();
+            }
+            ui.label(RichText::new("ascii wallpapers, live").small().weak());
+            ui.add_space(10.0);
+
+            // screen tabs
+            ui.horizontal_wrapped(|ui| {
+                for m in monitors {
+                    let selected = self.selected.as_ref() == Some(&m.id);
+                    let dot = if m.live { "●" } else { "○" };
+                    let text = RichText::new(format!("{dot} {}", m.name.to_lowercase()));
+                    if ui.add(egui::Button::selectable(selected, text)).clicked() {
+                        self.selected = Some(m.id.clone());
+                        self.error = None;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            let Some(m) = monitors.iter().find(|m| Some(&m.id) == self.selected.as_ref()) else {
+                ui.label("no displays found");
+                return;
+            };
+            let live = m.live;
+            let pending = self.pending.get(&m.id).cloned();
+
+            // preview card: click to choose, drop to replace
+            let w = ui.available_width();
+            let h = w * m.size[1] as f32 / m.size[0] as f32;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let hovering_file = ui.input(|i| !i.raw.hovered_files.is_empty());
+            let stroke = if hovering_file || resp.hovered() { accent } else { Color32::from_white_alpha(35) };
+            ui.painter().rect(rect, 10.0, Color32::from_black_alpha(170), Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+            if let Some(p) = &self.preview {
+                egui::Image::new((p.id, rect.size()))
+                    .corner_radius(CornerRadius::same(9))
+                    .paint_at(ui, rect.shrink(1.0));
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "drop a photo, video or gif\nor click to choose",
+                    FontId::new(12.0, FontFamily::Monospace),
+                    Color32::from_white_alpha(140),
+                );
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let exts: Vec<&str> = media::IMAGE_EXTS.iter().chain(media::VIDEO_EXTS).copied().collect();
+                if let Some(path) = rfd::FileDialog::new().add_filter("photos, videos, gifs", &exts).pick_file() {
+                    self.choose(path);
+                }
+            }
+
+            // file line
+            let file = pending.as_ref().or(store.screens.get(&m.id).and_then(|e| e.media.as_ref()));
+            let (name, state) = match (&pending, file) {
+                (Some(p), _) => (file_name(p), "not set yet"),
+                (None, Some(p)) if live => (file_name(p), "live"),
+                _ => ("no file".to_owned(), ""),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(">").color(accent));
+                ui.label(RichText::new(name).monospace());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(state).small().weak()));
+            });
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(format!("! {e}")).color(accent.lerp_to_gamma(Color32::WHITE, 0.3)));
+            }
+            ui.add_space(8.0);
+
+            // settings
+            section(ui, "settings", accent);
+            let before = store.settings(&m.id);
+            let mut s = before.clone();
+            row(ui, "font", |ui| {
+                egui::ComboBox::from_id_salt("font")
+                    .selected_text(&s.font)
+                    .width(ui.available_width())
+                    .height(260.0)
+                    .show_ui(ui, |ui| {
+                        if self.fonts.is_empty() {
+                            ui.label(RichText::new("loading fonts…").weak());
+                        }
+                        for f in &self.fonts {
+                            ui.selectable_value(&mut s.font, f.clone(), f);
+                        }
+                    });
+            });
+            row(ui, "size", |ui| block_slider(ui, &mut s.font_size, 6.0..=24.0, accent, |v| format!("{v:.0} pt")));
+            row(ui, "contrast", |ui| block_slider(ui, &mut s.contrast, 0.5..=2.5, accent, |v| format!("{v:.2}")));
+            row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
+            row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
+            row(ui, "shape", |ui| {
+                if ui.add(egui::Button::selectable(!s.fit, "fill")).clicked() {
+                    s.fit = false;
+                }
+                if ui.add(egui::Button::selectable(s.fit, "fit")).clicked() {
+                    s.fit = true;
+                }
+            });
+            s.font_size = s.font_size.round();
+            if s != before {
+                actions.push(Action::Settings { id: m.id.clone(), settings: s });
+            }
+            ui.add_space(12.0);
+
+            // actions
+            ui.horizontal(|ui| {
+                let mut login = self.login;
+                let toggle = ui
+                    .add_enabled(self.in_bundle, egui::Checkbox::new(&mut login, "launch at login"))
+                    .on_disabled_hover_text("available when running Glyphpaper.app");
+                if toggle.changed() {
+                    self.login = login;
+                    actions.push(Action::Login(login));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let set = match pending.is_some() {
+                        true => egui::Button::new(RichText::new("[ set ]").color(Color32::BLACK).strong()).fill(accent),
+                        false => egui::Button::new("[ set ]"),
+                    };
+                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.add_enabled(pending.is_some(), set).clicked() || (enter && pending.is_some()) {
+                        actions.push(Action::Set { id: m.id.clone(), path: pending.clone().unwrap() });
+                    }
+                    if ui.add_enabled(live, egui::Button::new("[ stop ]")).clicked() {
+                        actions.push(Action::Stop(m.id.clone()));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("quit").small().weak()).frame(false)).clicked() {
+                    actions.push(Action::Quit);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().weak());
+                });
+            });
+        });
+        self.content_h = frame.response.rect.height().ceil();
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn section(ui: &mut egui::Ui, title: &str, accent: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(">").color(accent));
+        ui.label(RichText::new(title).strong());
+    });
+    ui.add_space(2.0);
+}
+
+fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(72.0, 18.0), Sense::hover());
+        let font = TextStyle::Body.resolve(ui.style());
+        ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, font, Color32::from_white_alpha(120));
+        add(ui);
+    });
+}
+
+/// A slider drawn as a bar of blocks: ▕██████░░░░▏ 10 pt
+fn block_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    accent: Color32,
+    text: impl Fn(f32) -> String,
+) {
+    let (lo, hi) = (*range.start(), *range.end());
+    let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::click_and_drag());
+    let rect = full.with_max_x(full.right() - 62.0);
+    // Presses on the value text don't jump the bar to max.
+    let on_bar = ui.input(|i| i.pointer.press_origin()).is_some_and(|o| o.x <= rect.right());
+    if let Some(pos) = resp.interact_pointer_pos().filter(|_| on_bar) {
+        *value = lo + ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * (hi - lo);
+    }
+    let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+    const BLOCKS: usize = 22;
+    let filled = (t * BLOCKS as f32).round() as usize;
+    let gap = 2.0;
+    let bw = (rect.width() - gap * (BLOCKS - 1) as f32) / BLOCKS as f32;
+    let dim = if resp.hovered() { 60 } else { 34 };
+    for i in 0..BLOCKS {
+        let x = rect.left() + i as f32 * (bw + gap);
+        let block = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(bw, rect.height() - 4.0));
+        let color = if i < filled { accent } else { Color32::from_white_alpha(dim) };
+        ui.painter().rect_filled(block, 1.5, color);
+    }
+    let font = TextStyle::Monospace.resolve(ui.style());
+    ui.painter().text(full.right_center(), egui::Align2::RIGHT_CENTER, text(*value), font, Color32::from_white_alpha(230));
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some((bytes, index)) = platform::ui_font() {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert("system-mono".into(), Arc::new(data));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().insert(0, "system-mono".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn apply_theme(ctx: &egui::Context, accent: Color32) {
+    let white = Color32::from_white_alpha;
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = Color32::from_rgba_premultiplied(18, 18, 20, 245);
+    v.window_stroke = Stroke::new(1.0, white(30));
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.popup_shadow = egui::Shadow::NONE;
+    v.override_text_color = Some(white(230));
+    v.extreme_bg_color = Color32::from_black_alpha(110);
+    v.selection.bg_fill = accent.gamma_multiply(0.45);
+    v.selection.stroke = Stroke::new(1.0, accent);
+    let widgets = &mut v.widgets;
+    for (w, fill, stroke) in [
+        (&mut widgets.noninteractive, 0, 22),
+        (&mut widgets.inactive, 16, 34),
+        (&mut widgets.hovered, 30, 70),
+        (&mut widgets.active, 44, 110),
+        (&mut widgets.open, 30, 70),
+    ] {
+        w.bg_fill = white(fill);
+        w.weak_bg_fill = white(fill);
+        w.bg_stroke = Stroke::new(1.0, white(stroke));
+        w.corner_radius = CornerRadius::same(6);
+        w.expansion = 0.0;
+    }
+    widgets.hovered.bg_stroke = Stroke::new(1.0, accent.gamma_multiply(0.8));
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|style| {
+        style.visuals = v.clone();
+        style.spacing.item_spacing = vec2(8.0, 7.0);
+        style.spacing.button_padding = vec2(10.0, 4.0);
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(16.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(12.5, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
+            (TextStyle::Small, FontId::new(10.5, FontFamily::Proportional)),
+        ]
+        .into();
+    });
+}

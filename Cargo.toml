@@ -1,0 +1,31 @@
+[package]
+name = "glyphpaper"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+egui = "0.38"
+egui-wgpu = "0.38"
+egui-winit = "0.38"
+font-kit = "0.14"
+pathfinder_geometry = "0.5"
+png = "0.18.1"
+pollster = "1.0.3"
+rfd = "0.18"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tray-icon = "0.28"
+window-vibrancy = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-image-io = "0.3"
+objc2-service-management = "0.3"
