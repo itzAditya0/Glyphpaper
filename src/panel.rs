@@ -13,7 +13,7 @@ use egui_winit::winit::window::{Window, WindowId, WindowLevel};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 380.0;
@@ -60,7 +60,6 @@ pub struct Panel {
     pub error: Option<String>,
     preview: Option<Preview>,
     fonts: Vec<String>,
-    fonts_rx: Option<mpsc::Receiver<Vec<String>>>,
     login: bool,
     in_bundle: bool,
     repaint_at: Option<Instant>,
@@ -104,10 +103,6 @@ impl Panel {
         );
         let renderer = egui_wgpu::Renderer::new(&gpu.device, SURFACE_FORMAT, Default::default());
 
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::atlas::monospace_families());
-        });
         let in_bundle = std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
         Ok(Self {
             window,
@@ -121,8 +116,7 @@ impl Panel {
             pending: HashMap::new(),
             error: None,
             preview: None,
-            fonts: vec![],
-            fonts_rx: Some(rx),
+            fonts: platform::monospace_families(),
             login: false,
             in_bundle,
             repaint_at: None,
@@ -203,10 +197,6 @@ impl Panel {
     }
 
     pub fn redraw(&mut self, gpu: &Gpu, monitors: &[MonitorInfo], store: &Store) -> Vec<Action> {
-        if let Some(fonts) = self.fonts_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.fonts = fonts;
-            self.fonts_rx = None;
-        }
         if !self.selected.as_ref().is_some_and(|id| monitors.iter().any(|m| &m.id == id)) {
             self.selected = monitors.first().map(|m| m.id.clone());
         }
@@ -277,8 +267,7 @@ impl Panel {
             .filter(|d| *d < Duration::from_secs(60))
             .map(|d| now + d);
         let blink = now + Duration::from_millis(500);
-        let font_load = self.fonts_rx.as_ref().map(|_| now + Duration::from_millis(200));
-        self.repaint_at = [egui_due, preview_due, Some(blink), font_load].into_iter().flatten().min();
+        self.repaint_at = [egui_due, preview_due, Some(blink)].into_iter().flatten().min();
         actions
     }
 
@@ -447,9 +436,6 @@ impl Panel {
                     .width(ui.available_width())
                     .height(260.0)
                     .show_ui(ui, |ui| {
-                        if self.fonts.is_empty() {
-                            ui.label(RichText::new("loading fonts…").weak());
-                        }
                         for f in &self.fonts {
                             ui.selectable_value(&mut s.font, f.clone(), f);
                         }

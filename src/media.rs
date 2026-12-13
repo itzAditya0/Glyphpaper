@@ -133,11 +133,16 @@ impl Player {
     }
 
     /// When the next frame is due (None = nothing will change on its own).
-    pub fn next_deadline(&self) -> Option<Instant> {
-        match &self.source {
+    pub fn next_deadline(&mut self) -> Option<Instant> {
+        match &mut self.source {
             Source::Still { .. } => None,
-            Source::Gif { frames, total, .. } => {
+            Source::Gif { frames, total, index } => {
                 let t = self.clock.now();
+                // Due once the clock has left the frame on screen. (Returning the next
+                // boundary instead would move ahead every time we woke up for it.)
+                if gif_index(frames, *total, t) != *index {
+                    return self.clock.since.map(|_| Instant::now());
+                }
                 let loop_start = t - t.rem_euclid(*total);
                 let mut end = loop_start;
                 for f in frames {
@@ -148,11 +153,21 @@ impl Player {
                 }
                 self.clock.instant_at(end)
             }
-            Source::Video { next, .. } => match next {
-                Some(f) => self.clock.instant_at(f.time),
-                // Decoder hasn't caught up: check back shortly.
-                None => self.clock.since.map(|_| Instant::now() + Duration::from_millis(8)),
-            },
+            Source::Video { rx, next, .. } => {
+                // Peek here, not only in poll(): poll runs on draw, and we only draw when due.
+                if next.is_none() {
+                    match rx.try_recv() {
+                        Ok(f) => *next = Some(f),
+                        Err(TryRecvError::Disconnected) => return None, // decoder gave up
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+                match next {
+                    Some(f) => self.clock.instant_at(f.time),
+                    // Decoder hasn't caught up: check back shortly.
+                    None => self.clock.since.map(|_| Instant::now() + Duration::from_millis(8)),
+                }
+            }
         }
     }
 
@@ -176,4 +191,51 @@ fn gif_index(frames: &[Frame], total: f64, t: f64) -> usize {
         t -= f.time;
     }
     frames.len() - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(time: f64) -> Frame {
+        Frame { width: 1, height: 1, bgra: false, data: vec![0; 4], time }
+    }
+
+    #[test]
+    fn video_deadline_sees_decoded_frames_without_a_draw() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
+        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false };
+
+        // Nothing decoded yet: re-check soon rather than never.
+        let soon = player.next_deadline().unwrap();
+        assert!(soon <= Instant::now() + Duration::from_millis(8));
+
+        // A frame due in 0.5 s is found by the deadline itself (poll hasn't run).
+        tx.send(frame(0.5)).unwrap();
+        let due = player.next_deadline().unwrap();
+        assert!(due > Instant::now() + Duration::from_millis(400));
+
+        // Once that frame is consumed and the decoder is gone, nothing more is coming.
+        drop(tx);
+        if let Source::Video { next, .. } = &mut player.source {
+            *next = None;
+        }
+        assert_eq!(player.next_deadline(), None);
+    }
+
+    #[test]
+    fn gif_deadline_is_due_once_the_shown_frame_is_over() {
+        // Two 100 ms frames; the clock reads 150 ms.
+        let clock = Clock { base: Duration::from_millis(150), since: Some(Instant::now()) };
+        let source = Source::Gif { frames: vec![frame(0.1), frame(0.1)], total: 0.2, index: 0 };
+        let mut player = Player { source, clock, fresh: false };
+        // Frame 0 is still on screen but over: draw now.
+        assert!(player.next_deadline().unwrap() <= Instant::now());
+        // Frame 1 is on screen: next change at 200 ms, ~50 ms from now.
+        assert!(player.poll().is_some());
+        let next = player.next_deadline().unwrap();
+        assert!(next > Instant::now() + Duration::from_millis(30));
+        assert!(next <= Instant::now() + Duration::from_millis(50));
+    }
 }

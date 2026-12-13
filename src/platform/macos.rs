@@ -9,7 +9,8 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSColor, NSColorSpace, NSScreen, NSView, NSWindowCollectionBehavior, NSWorkspace,
+    NSColor, NSColorSpace, NSFont, NSFontManager, NSFontTraitMask, NSScreen, NSView, NSWindowCollectionBehavior,
+    NSWorkspace,
 };
 use objc2_core_graphics::{
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGWindowLevelForKey,
@@ -83,6 +84,22 @@ fn ns_screen(native: u32) -> Option<Retained<NSScreen>> {
             .and_then(|n| n.downcast::<NSNumber>().ok())
             .is_some_and(|n| n.unsignedIntValue() == native)
     })
+}
+
+/// Installed fixed-pitch font families, from font metadata only (no font files get read).
+pub fn monospace_families() -> Vec<String> {
+    let Some(mtm) = MainThreadMarker::new() else { return vec![] };
+    let names = NSFontManager::sharedFontManager(mtm).availableFontNamesWithTraits(NSFontTraitMask::FixedPitchFontMask);
+    let mut out: Vec<String> = names
+        .iter()
+        .flat_map(|names| names.iter())
+        .filter_map(|name| NSFont::fontWithName_size(&name, 12.0)?.familyName())
+        .map(|family| family.to_string())
+        .filter(|family| !family.starts_with('.'))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The name System Settings shows, e.g. "Built-in Retina Display".

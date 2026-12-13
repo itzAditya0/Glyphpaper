@@ -132,10 +132,15 @@ impl App {
             }
             screen.begin_transition(&self.gpu, &label, settings.transition_secs);
             self.screens.push(screen);
-            let original = current.filter(|p| !self.store.owns(p));
-            let entry = self.store.entry(id);
-            if entry.original_wallpaper.is_none() {
-                entry.original_wallpaper = original;
+            if self.store.entry(id).original_wallpaper.is_none()
+                && let Some(original) = current.filter(|p| !self.store.is_still(p))
+            {
+                let copy = self.store.copy_original(id, &original);
+                let entry = self.store.entry(id);
+                entry.original_wallpaper = Some(original);
+                if let Some(old) = copy.and_then(|c| entry.original_copy.replace(c)) {
+                    self.store.remove_owned(Some(&old));
+                }
             }
         }
         let old = self.store.entry(id).media.replace(media);
@@ -144,25 +149,33 @@ impl App {
         Ok(())
     }
 
-    fn stop(&mut self, id: &str) {
+    fn stop(&mut self, id: &str) -> Result<(), String> {
         let native = self.screens.iter().find(|s| s.id == id).map(|s| s.native);
         self.screens.retain(|s| s.id != id);
         let entry = self.store.entry(id).clone();
-        let restored = match (native, &entry.original_wallpaper) {
-            (Some(native), Some(original)) => platform::set_wallpaper(native, original)
-                .inspect_err(|e| eprintln!("glyphpaper: couldn't restore wallpaper: {e}"))
-                .is_ok(),
-            _ => false,
-        };
         self.store.remove_owned(entry.media.as_deref());
-        let e = self.store.entry(id);
-        e.media = None;
-        if restored {
+        self.store.entry(id).media = None;
+        // Their own file if it's still there, else our copy of it.
+        let target = [&entry.original_wallpaper, &entry.original_copy].into_iter().flatten().find(|p| p.exists());
+        let result = match (native, target) {
+            (None, _) => Ok(None),
+            (Some(_), None) if entry.original_wallpaper.is_none() => Ok(None),
+            (Some(_), None) => Err("its file is gone".to_owned()),
+            (Some(native), Some(t)) => platform::set_wallpaper(native, t).map(|_| Some(t.clone())),
+        };
+        if let Ok(Some(restored)) = &result {
+            let e = self.store.entry(id);
             e.original_wallpaper = None;
             let still = e.still.take();
+            // macOS now points at whichever file we restored, so that one stays.
+            let copy = e.original_copy.take_if(|c| c != restored);
             self.store.remove_owned(still.as_deref());
+            self.store.remove_owned(copy.as_deref());
         }
         self.store.save();
+        result
+            .map(|_| ())
+            .map_err(|e| format!("couldn't put back your old wallpaper ({e}); pick one in System Settings"))
     }
 
     /// Write the finished frame as a PNG and make it the real macOS wallpaper.
@@ -171,7 +184,7 @@ impl App {
         screen.still_due = None;
         let [w, h] = screen.ascii.size();
         // shortcut: renders + encodes on the main thread (~100 ms hitch once per change); thread it if noticed.
-        let rgba = screen.ascii.export(&self.gpu);
+        let rgba = screen.export(&self.gpu);
         let path = self.store.new_still_path(&screen.id);
         let result = store::write_png(&path, w, h, &rgba).and_then(|_| platform::set_wallpaper(screen.native, &path));
         if let Err(e) = result {
@@ -193,10 +206,7 @@ impl App {
                         p.pending.remove(&id);
                     }
                 }),
-                Action::Stop(id) => {
-                    self.stop(&id);
-                    Ok(())
-                }
+                Action::Stop(id) => self.stop(&id),
                 Action::Settings { id, settings } => {
                     self.store.entry(&id).settings = settings.clone();
                     self.store.save();
@@ -290,9 +300,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         let mut wake = self.next_poll;
-        for screen in &self.screens {
+        for screen in &mut self.screens {
             for t in [screen.next_deadline(), screen.still_due].into_iter().flatten() {
-                if t <= now {
+                // Fresh clock: "due now" deadlines are built after `now`, so `t <= now` would
+                // miss them and WaitUntil(t) would spin without ever drawing.
+                if t <= Instant::now() {
                     screen.request_redraw();
                 } else {
                     wake = wake.min(t);
@@ -300,7 +312,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         if let Some(t) = self.panel.as_ref().and_then(|p| p.next_repaint()) {
-            if t <= now {
+            if t <= Instant::now() {
                 self.panel.as_ref().unwrap().request_redraw();
             } else {
                 wake = wake.min(t);

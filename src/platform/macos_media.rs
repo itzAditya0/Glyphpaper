@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use crate::media::Frame;
+use objc2_core_media::CMSampleBuffer;
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVMediaTypeVideo, AVURLAsset,
 };
@@ -108,7 +109,8 @@ pub fn spawn_video(path: &Path) -> Receiver<Frame> {
         .spawn(move || {
             let mut offset = 0.0;
             loop {
-                match decode_pass(&path, offset, &tx) {
+                // Each pass allocates a fresh asset + reader; drain them before the next loop.
+                match objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, &tx)) {
                     Ok(Some(duration)) if duration > 0.0 => offset += duration,
                     Ok(_) => return, // receiver gone, or a zero-length file
                     Err(e) => {
@@ -153,30 +155,22 @@ fn decode_pass(
             return Err("couldn't start reading".into());
         }
         let mut frames = 0;
-        while let Some(sample) = output.copyNextSampleBuffer() {
-            let Some(buffer) = sample.image_buffer() else { continue };
-            let pts = sample.presentation_time_stamp().seconds();
-            let (w, h) = (CVPixelBufferGetWidth(&buffer), CVPixelBufferGetHeight(&buffer));
-            if CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
-                continue;
-            }
-            let base = CVPixelBufferGetBaseAddress(&buffer) as *const u8;
-            let stride = CVPixelBufferGetBytesPerRow(&buffer);
-            let mut data = Vec::with_capacity(w * h * 4);
-            if !base.is_null() {
-                for row in 0..h {
-                    // Rows may be padded: copy exactly w*4 bytes from each `stride`.
-                    data.extend_from_slice(std::slice::from_raw_parts(base.add(row * stride), w * 4));
+        loop {
+            // AVAssetReader autoreleases per sample; without a pool per frame the decoded
+            // frames (IOSurface-backed, ~8 MB each at 1080p) are never freed on this thread.
+            let step = objc2::rc::autoreleasepool(|_| {
+                let sample = output.copyNextSampleBuffer()?;
+                Some(copy_frame(&sample, offset))
+            });
+            match step {
+                None => break,
+                Some(None) => continue,
+                Some(Some(frame)) => {
+                    frames += 1;
+                    if tx.send(frame).is_err() {
+                        return Ok(None);
+                    }
                 }
-            }
-            CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly);
-            if data.len() != w * h * 4 {
-                continue;
-            }
-            frames += 1;
-            let frame = Frame { width: w as u32, height: h as u32, bgra: true, data, time: offset + pts };
-            if tx.send(frame).is_err() {
-                return Ok(None);
             }
         }
         if reader.status() == AVAssetReaderStatus::Failed {
@@ -189,3 +183,31 @@ fn decode_pass(
     }
 }
 
+
+/// Copy one decoded BGRA sample out of its pixel buffer.
+///
+/// # Safety
+/// `sample` must come from an AVAssetReader output configured for 32BGRA.
+unsafe fn copy_frame(sample: &CMSampleBuffer, offset: f64) -> Option<Frame> {
+    // SAFETY: the base address is read only between lock and unlock, row by row within
+    // `bytesPerRow`, and the buffer is BGRA so each row holds at least `w * 4` bytes.
+    unsafe {
+        let buffer = sample.image_buffer()?;
+        let pts = sample.presentation_time_stamp().seconds();
+        let (w, h) = (CVPixelBufferGetWidth(&buffer), CVPixelBufferGetHeight(&buffer));
+        if CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            return None;
+        }
+        let base = CVPixelBufferGetBaseAddress(&buffer) as *const u8;
+        let stride = CVPixelBufferGetBytesPerRow(&buffer);
+        let mut data = Vec::with_capacity(w * h * 4);
+        if !base.is_null() {
+            for row in 0..h {
+                // Rows may be padded: copy exactly w*4 bytes from each `stride`.
+                data.extend_from_slice(std::slice::from_raw_parts(base.add(row * stride), w * 4));
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly);
+        (data.len() == w * h * 4).then_some(Frame { width: w as u32, height: h as u32, bgra: true, data, time: offset + pts })
+    }
+}

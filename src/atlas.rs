@@ -80,27 +80,6 @@ pub fn build(family: &str, px: f32) -> Result<Atlas, String> {
     Ok(Atlas { cell_w, cell_h, pixels, ramp: ramp.try_into().unwrap() })
 }
 
-/// Installed monospace families (slow: loads one face per family, so call off the main thread).
-pub fn monospace_families() -> Vec<String> {
-    let source = SystemSource::new();
-    let mut out: Vec<String> = source
-        .all_families()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| !f.starts_with('.'))
-        .filter(|f| {
-            source
-                .select_family_by_name(f)
-                .ok()
-                .and_then(|fam| fam.fonts().first()?.load().ok())
-                .is_some_and(|font| font.is_monospace())
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
 /// A `size`x`size` RGBA template icon of one character (black, alpha = ink).
 pub fn icon(ch: char, size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];

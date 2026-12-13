@@ -40,6 +40,8 @@ pub struct Entry {
     pub settings: Settings,
     /// What macOS showed before we first took over, for Stop.
     pub original_wallpaper: Option<PathBuf>,
+    /// Our copy of `original_wallpaper`, in case the user moves or deletes theirs.
+    pub original_copy: Option<PathBuf>,
     /// The still we last set as the real wallpaper.
     pub still: Option<PathBuf>,
 }
@@ -116,6 +118,23 @@ impl Store {
     pub fn new_still_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("still-{id}-{}.png", stamp()))
     }
+
+    /// One of our exported stills, as opposed to a picture that was the user's.
+    pub fn is_still(&self, path: &Path) -> bool {
+        self.owns(path) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("still-"))
+    }
+
+    /// Copy the wallpaper we're replacing into our folder; None if there's nothing to copy.
+    pub fn copy_original(&self, id: &str, src: &Path) -> Option<PathBuf> {
+        // System pictures don't move, and our own copy is already safe.
+        if src.starts_with("/System") || self.owns(src) {
+            return None;
+        }
+        let ext = src.extension()?.to_string_lossy();
+        let dest = self.dir.join(format!("original-{id}-{}.{ext}", stamp()));
+        fs::create_dir_all(&self.dir).and_then(|_| fs::copy(src, &dest)).ok()?;
+        Some(dest)
+    }
 }
 
 pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
@@ -149,6 +168,16 @@ mod tests {
         assert_eq!(loaded.screens, store.screens);
         assert!(loaded.owns(&dir.join("still-x.png")));
         assert!(!loaded.owns(Path::new("/System/Library/Desktop Pictures/x.heic")));
+
+        // The replaced wallpaper gets copied; our stills and system pictures don't.
+        let user_pic = std::env::temp_dir().join(format!("glyphpaper-test-user-{}.png", stamp()));
+        fs::write(&user_pic, b"png").unwrap();
+        let copy = loaded.copy_original("abc", &user_pic).unwrap();
+        assert!(loaded.owns(&copy) && !loaded.is_still(&copy) && fs::read(&copy).unwrap() == b"png");
+        assert!(loaded.is_still(&loaded.new_still_path("abc")));
+        assert_eq!(loaded.copy_original("abc", &copy), None);
+        assert_eq!(loaded.copy_original("abc", Path::new("/System/Library/x.heic")), None);
+        let _ = fs::remove_file(user_pic);
 
         // Old configs missing new fields still load.
         fs::write(dir.join("config.json"), r#"{"abc":{"media":null}}"#).unwrap();

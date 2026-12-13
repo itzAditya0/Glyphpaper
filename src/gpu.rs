@@ -328,6 +328,10 @@ impl Ascii {
         self.size
     }
 
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2], scale: f32) -> Result<(), String> {
         let settings = self.settings.clone();
         self.configure(gpu, &settings, size, scale)

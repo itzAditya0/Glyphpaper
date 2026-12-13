@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 struct Running {
     kind: u32,
     seed: u32,
-    start: Instant,
+    /// Set at the first presented frame, so a window that appears late still shows all of it.
+    start: Option<Instant>,
     secs: f32,
 }
 
@@ -29,8 +30,9 @@ pub struct Screen {
     player: Player,
     running: Option<Running>,
     occluded: bool,
-    shown: bool,
     redraw: bool,
+    /// After a failed acquire, wait until then instead of spinning.
+    retry_at: Instant,
     /// When to (re)write the real-wallpaper still.
     pub still_due: Option<Instant>,
 }
@@ -47,7 +49,9 @@ impl Screen {
             .with_title("Glyphpaper")
             .with_decorations(false)
             .with_resizable(false)
-            .with_visible(false)
+            // Transparent until the first frame lands, so the old wallpaper shows instead of a
+            // black flash. (Hidden would be worse: macOS reports it occluded and we'd never draw.)
+            .with_transparent(true)
             .with_position(monitor.position())
             .with_inner_size(monitor.size());
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
@@ -67,8 +71,8 @@ impl Screen {
             player,
             running: None,
             occluded: false,
-            shown: false,
             redraw: true,
+            retry_at: Instant::now(),
             still_due: None,
         })
     }
@@ -91,7 +95,7 @@ impl Screen {
     pub fn begin_transition(&mut self, gpu: &Gpu, label: &str, secs: f32) {
         let seed = std::collections::hash_map::RandomState::new().hash_one(Instant::now()) as u32;
         self.ascii.set_prompt(gpu, &format!("$ glyphpaper set {label}"));
-        self.running = Some(Running { kind: seed & 1, seed, start: Instant::now(), secs: secs.max(0.1) });
+        self.running = Some(Running { kind: seed & 1, seed, start: None, secs: secs.max(0.1) });
         self.still_due = None;
         self.redraw = true;
     }
@@ -115,8 +119,12 @@ impl Screen {
 
     pub fn resized(&mut self, gpu: &Gpu) {
         let size = self.window.inner_size();
-        self.config = gpu.configure(&self.surface, [size.width, size.height], false);
         let scale = self.window.scale_factor() as f32;
+        // macOS sends one at creation; re-exporting the still for it would reset the wallpaper.
+        if [size.width, size.height] == self.ascii.size() && scale == self.ascii.scale() {
+            return;
+        }
+        self.config = gpu.configure(&self.surface, [size.width, size.height], false);
         if let Err(e) = self.ascii.resize(gpu, [self.config.width, self.config.height], scale) {
             eprintln!("glyphpaper: resize: {e}");
         }
@@ -134,11 +142,19 @@ impl Screen {
         }
     }
 
-    pub fn next_deadline(&self) -> Option<Instant> {
-        if !self.shown || self.redraw || (self.running.is_some() && !self.occluded) {
-            return Some(Instant::now());
+    pub fn next_deadline(&mut self) -> Option<Instant> {
+        if self.occluded {
+            return None;
         }
-        if self.occluded { None } else { self.player.next_deadline() }
+        let due = if self.redraw || self.running.is_some() { Some(Instant::now()) } else { self.player.next_deadline() };
+        due.map(|t| t.max(self.retry_at))
+    }
+
+    /// The finished picture as RGBA, for the real-wallpaper still.
+    pub fn export(&mut self, gpu: &Gpu) -> Vec<u8> {
+        // The window may not have drawn yet (occluded, or just created), so upload explicitly.
+        self.ascii.upload(gpu, self.player.current());
+        self.ascii.export(gpu)
     }
 
     pub fn request_redraw(&self) {
@@ -146,12 +162,17 @@ impl Screen {
     }
 
     pub fn draw(&mut self, gpu: &Gpu) {
-        if let Some(frame) = self.player.poll() {
-            self.ascii.upload(gpu, frame);
+        // Acquire first: a video frame uploaded but never submitted stays in wgpu's staging memory.
+        let Some(frame) = gpu.acquire(&self.surface, &self.config) else {
+            self.retry_at = Instant::now() + Duration::from_millis(100);
+            return;
+        };
+        if let Some(picture) = self.player.poll() {
+            self.ascii.upload(gpu, picture);
         }
         let mut transition = None;
-        if let Some(r) = &self.running {
-            let progress = r.start.elapsed().as_secs_f32() / r.secs;
+        if let Some(r) = &mut self.running {
+            let progress = r.start.get_or_insert_with(Instant::now).elapsed().as_secs_f32() / r.secs;
             if progress < 1.0 {
                 transition = Some(Transition { kind: r.kind, seed: r.seed, progress });
             } else {
@@ -159,15 +180,9 @@ impl Screen {
                 self.still_due = Some(Instant::now());
             }
         }
-        let Some(frame) = gpu.acquire(&self.surface, &self.config) else { return };
         let view = frame.texture.create_view(&Default::default());
         self.ascii.render(gpu, &view, SURFACE_FORMAT, transition);
         gpu.queue.present(frame);
         self.redraw = false;
-        if !self.shown {
-            // Shown only once there's a picture, so setting a wallpaper never flashes black.
-            self.window.set_visible(true);
-            self.shown = true;
-        }
     }
 }
