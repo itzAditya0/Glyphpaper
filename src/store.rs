@@ -140,8 +140,9 @@ impl Store {
         // Configs from before playlists: the one wallpaper becomes a list of one.
         for e in screens.values_mut() {
             if let Some(media) = e.media.clone().filter(|_| e.playlist.is_empty()) {
-                let name = media.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                e.playlist.push(Item { path: media, name });
+                // Their file name wasn't kept back then; ours is just a timestamp.
+                let ext = media.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                e.playlist.push(Item { path: media, name: format!("earlier wallpaper.{ext}") });
             }
         }
         Self { dir, screens }
@@ -310,7 +311,7 @@ mod tests {
         fs::write(dir.join("config.json"), old).unwrap();
         let store = Store::load(dir.clone());
         let e = &store.screens["abc"];
-        assert_eq!(e.playlist, vec![Item { path: "/m/abc-1.jpeg".into(), name: "abc-1.jpeg".into() }]);
+        assert_eq!(e.playlist, vec![Item { path: "/m/abc-1.jpeg".into(), name: "earlier wallpaper.jpeg".into() }]);
         assert_eq!(e.current(), Some(0));
         // Auto tone is on, and old slider tweaks don't stack on top of it.
         assert!(e.settings.auto && e.settings.contrast == 1.0 && e.settings.brightness == 0.0);
