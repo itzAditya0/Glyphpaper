@@ -365,6 +365,10 @@ impl Panel {
             p.ascii.upload(gpu, frame);
             p.dirty = true;
         }
+        if let Some(look) = p.player.refined_look() {
+            p.ascii.set_look(look);
+            p.dirty = true;
+        }
         if std::mem::take(&mut p.dirty) {
             let view = p.texture.create_view(&Default::default());
             p.ascii.render(gpu, &view, OFFSCREEN_FORMAT, None);

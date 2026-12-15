@@ -416,7 +416,7 @@ impl Ascii {
     pub fn old_from_frame(&mut self, gpu: &Gpu, frame: &Frame) {
         let src = Self::source_texture(gpu, frame, None);
         self.old = gpu.texture("old", self.grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
-        let look = look::analyze(frame, true);
+        let look = look::analyze(frame);
         let u = self.uniforms_for([frame.width, frame.height], frame.turns.into(), &look, None);
         gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let mut enc = gpu.device.create_command_encoder(&Default::default());

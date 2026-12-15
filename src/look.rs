@@ -104,9 +104,8 @@ fn shrink(frame: &Frame) -> (usize, usize, Vec<[f32; 3]>) {
 }
 
 #[allow(clippy::needless_range_loop)] // 2D grids read clearest with x/y indices
-/// `still`: a photo, whose subject we can frame tightly. Video and GIF subjects move, so
-/// for those the whole content box is the focus.
-pub fn analyze(frame: &Frame, still: bool) -> Look {
+/// Read one picture. For moving media, `combine` the looks of many frames.
+pub fn analyze(frame: &Frame) -> Look {
     if frame.width == 0 || frame.height == 0 || frame.data.len() < (frame.width * frame.height * 4) as usize {
         return Look::default();
     }
@@ -160,8 +159,7 @@ pub fn analyze(frame: &Frame, still: bool) -> Look {
         }
     }
     // Heads are small next to bodies, so barely trim the top; the bottom can go.
-    let ((fx0, fx1), (fy0, fy1)) =
-        if still { (span(&fcols, (0.03, 0.03)), span(&frows, (0.004, 0.08))) } else { ((cx0, cx1), (cy0, cy1)) };
+    let ((fx0, fx1), (fy0, fy1)) = (span(&fcols, (0.03, 0.03)), span(&frows, (0.004, 0.08)));
 
     // Levels from the content's own luma.
     let mut lumas: Vec<f32> = (cy0..cy1)
@@ -190,6 +188,39 @@ pub fn analyze(frame: &Frame, still: bool) -> Look {
         black,
         white,
         gamma,
+    }
+}
+
+/// One look for a whole video or GIF from its frames' looks: the subject's box covers
+/// where it goes over time (ignoring the odd outlier frame, like a flash or a cut), and the
+/// levels suit most frames.
+pub fn combine(looks: &[Look]) -> Look {
+    let Some(first) = looks.first() else { return Look::default() };
+    if looks.len() == 1 {
+        return *first;
+    }
+    let pick = |f: &dyn Fn(&Look) -> f32, q: f32| {
+        let mut v: Vec<f32> = looks.iter().map(f).collect();
+        v.sort_by(f32::total_cmp);
+        quantile(&v, q)
+    };
+    let edges = |b: &dyn Fn(&Look) -> [f32; 4], lo: f32| {
+        [pick(&|l| b(l)[0], lo), pick(&|l| b(l)[1], lo), pick(&|l| b(l)[2], 1.0 - lo), pick(&|l| b(l)[3], 1.0 - lo)]
+    };
+    let content = edges(&|l| l.content, 0.05);
+    let mut focus = edges(&|l| l.focus, 0.1);
+    for i in 0..2 {
+        focus[i] = focus[i].max(content[i]);
+        focus[i + 2] = focus[i + 2].min(content[i + 2]).max(focus[i] + 1e-3);
+    }
+    let black = pick(&|l| l.black, 0.25);
+    Look {
+        content,
+        focus,
+        pad: [pick(&|l| l.pad[0], 0.5), pick(&|l| l.pad[1], 0.5), pick(&|l| l.pad[2], 0.5)],
+        black,
+        white: pick(&|l| l.white, 0.75).max(black + 0.2).min(1.0),
+        gamma: pick(&|l| l.gamma, 0.5),
     }
 }
 
@@ -325,7 +356,7 @@ mod tests {
 
     #[test]
     fn finds_the_content_on_a_plain_background() {
-        let look = analyze(&picture(400, 800, [100, 400, 300, 800]), true);
+        let look = analyze(&picture(400, 800, [100, 400, 300, 800]));
         let c = look.content;
         assert!(near(c[0], 0.25) && near(c[1], 0.5) && near(c[2], 0.75) && near(c[3], 1.0), "{c:?}");
         assert!(look.pad.iter().all(|&v| v < 0.05), "black background: {:?}", look.pad);
@@ -335,7 +366,7 @@ mod tests {
     #[test]
     fn auto_keeps_a_portrait_subject_whole_and_fill_covers() {
         // Portrait phone wallpaper: subject in the bottom half, black above.
-        let look = analyze(&picture(400, 800, [40, 380, 360, 800]), true);
+        let look = analyze(&picture(400, 800, [40, 380, 360, 800]));
         let dst = [2560, 1440];
         let v = view(&look, [400, 800], dst, Shape::Auto);
         // Every point of the subject lands on screen.
@@ -376,14 +407,33 @@ mod tests {
         // And the analysis itself, on degenerate frames.
         for (w, h) in [(1, 1), (1, 500), (500, 1), (3, 3)] {
             let f = picture(w, h, [0, 0, w / 2, h / 2]);
-            let look = analyze(&f, true);
+            let look = analyze(&f);
             assert!(look.black.is_finite() && look.white > look.black && look.gamma.is_finite(), "{w}x{h} {look:?}");
         }
     }
 
     #[test]
+    fn moving_subject_stays_in_frame_and_outlier_frames_dont_count() {
+        // A subject drifting left to right across a portrait video, plus one white flash frame.
+        let mut looks: Vec<Look> = (0..20)
+            .map(|i| {
+                let x = 40 + i * 8;
+                analyze(&picture(400, 800, [x, 300, x + 160, 800]))
+            })
+            .collect();
+        looks.push(analyze(&picture(400, 800, [0, 0, 400, 800])));
+        let all = combine(&looks);
+        // Covers where the subject went (x 40..352 of 400) ...
+        assert!(all.focus[0] < 0.15 && all.focus[2] > 0.85, "{all:?}");
+        // ... but not the flash, which would mean the whole black top too.
+        assert!(all.focus[1] > 0.3, "{all:?}");
+        assert_eq!(combine(&looks[..1]), looks[0]);
+        assert_eq!(combine(&[]), Look::default());
+    }
+
+    #[test]
     fn same_shape_pictures_are_left_alone() {
-        let look = analyze(&picture(1600, 900, [0, 0, 1600, 900]), true);
+        let look = analyze(&picture(1600, 900, [0, 0, 1600, 900]));
         for shape in [Shape::Auto, Shape::Fill, Shape::Fit] {
             let v = view(&look, [1600, 900], [2560, 1440], shape);
             assert!(near(v.scale[0], 1.0) && near(v.scale[1], 1.0) && near(v.offset[0], 0.0) && near(v.offset[1], 0.0), "{shape:?} {v:?}");

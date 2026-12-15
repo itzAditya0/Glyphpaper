@@ -172,6 +172,13 @@ impl Screen {
         if let Some(picture) = self.player.poll() {
             self.ascii.upload(gpu, picture);
         }
+        if let Some(look) = self.player.refined_look() {
+            self.ascii.set_look(look);
+            // The lock-screen still should match; once the transition is over, re-export.
+            if self.running.is_none() {
+                self.still_due = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
         let mut transition = None;
         if let Some(r) = &mut self.running {
             let progress = r.start.get_or_insert_with(Instant::now).elapsed().as_secs_f32() / r.secs;

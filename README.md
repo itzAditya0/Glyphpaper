@@ -81,7 +81,7 @@ The screen is cut into character cells. Each cell's average brightness picks a g
 
 - **Photos, GIFs and videos.** jpg, png, heic, webp, tiff and bmp photos; animated GIFs; mp4, mov and m4v videos, muted, looping, and upright even when shot on a phone.
 - **One wallpaper per display**, each with its own files and settings.
-- **Any picture fits.** A phone wallpaper or album cover on a wide screen keeps its subject whole: Glyphpaper finds the subject and crops only empty background, and where bars can't be avoided they match the picture's background and its edges fade into them.
+- **Any picture fits.** A phone wallpaper or album cover on a wide screen keeps its subject whole: Glyphpaper finds the subject and crops only empty background, and where bars can't be avoided they match the picture's background and its edges fade into them. Videos and GIFs are read across their whole length, so a subject that moves stays in frame.
 - **Tuned per picture.** Auto tone reads each picture's levels, so dark film stills, neon album art and busy illustrations all use the full glyph ramp.
 - **Several wallpapers, changing on their own.** Keep a list per display and change every 5 minutes to every day, or any number of minutes, in order or shuffled.
 - **Costs almost nothing.** Video is shrunk in the hardware decoder, playback pauses while the desktop is covered, and a still photo uses no GPU once its transition ends.
