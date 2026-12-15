@@ -17,6 +17,8 @@ final class GlyphpaperView: ScreenSaverView {
     private let layerDelegate = NoWindow()
     private var saver: OpaquePointer?
     private var link: CADisplayLink?
+    /// Checks once a second whether the app changed this display's wallpaper.
+    private var follow: Timer?
     private var due: CFTimeInterval = 0
     private var stopped = false
     /// Nothing changes until something wakes us (a still after its transition).
@@ -58,6 +60,7 @@ final class GlyphpaperView: ScreenSaverView {
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
         link?.invalidate()
+        follow?.invalidate()
         glyphpaper_saver_free(saver)
     }
 
@@ -143,12 +146,22 @@ final class GlyphpaperView: ScreenSaverView {
         let l = displayLink(target: self, selector: #selector(tick(_:)))   // follows this view's screen
         l.add(to: .main, forMode: .common)
         link = l
+        // The app keeps changing wallpapers on its timer while the saver is up: follow it.
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let saver = self.saver, !self.stopped else { return }
+            if glyphpaper_saver_check(saver) { self.wake() }
+        }
+        t.tolerance = 0.25
+        RunLoop.main.add(t, forMode: .common)
+        follow = t
         wake()
     }
 
     private func end() {
         link?.invalidate()
         link = nil
+        follow?.invalidate()
+        follow = nil
         glyphpaper_saver_free(saver)   // also stops a video's decoder
         saver = nil
     }
