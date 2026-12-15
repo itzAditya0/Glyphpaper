@@ -80,7 +80,10 @@ The screen is cut into character cells. Each cell's average brightness picks a g
 ### And it behaves like a wallpaper
 
 - **Photos, GIFs and videos.** jpg, png, heic, webp, tiff and bmp photos; animated GIFs; mp4, mov and m4v videos, muted, looping, and upright even when shot on a phone.
-- **One wallpaper per display**, each with its own file and settings.
+- **One wallpaper per display**, each with its own files and settings.
+- **Any picture fits.** A phone wallpaper or album cover on a wide screen keeps its subject whole: Glyphpaper finds the subject and crops only empty background, and where bars can't be avoided they match the picture's background and its edges fade into them.
+- **Tuned per picture.** Auto tone reads each picture's levels, so dark film stills, neon album art and busy illustrations all use the full glyph ramp.
+- **Several wallpapers, changing on their own.** Keep a list per display and change every 5 minutes to every day, or any number of minutes, in order or shuffled.
 - **Costs almost nothing.** Video is shrunk in the hardware decoder, playback pauses while the desktop is covered, and a still photo uses no GPU once its transition ends.
 - **Lock screen matches.** It also sets a still ASCII frame as your real wallpaper, for the lock screen and Mission Control.
 - **Undo anytime.** **[ stop ]** puts your original wallpaper back, even if you've moved that file since.
@@ -97,14 +100,17 @@ Everything lives in the menu-bar panel, which follows your macOS accent color.
 4. Adjust the settings below. The preview updates as you go.
 5. Press **[ set ]** or Enter.
 
+Every file you set joins that display's **wallpapers** list. **+ add** (or dropping several files at once) adds more without changing what's on screen. Click a name to show it, **×** to remove it. With two or more, **change** picks how often the next one comes up: never, every 5 / 15 / 30 minutes, hourly, every 6 hours, daily, or a custom number of minutes, with **shuffle** for a random order.
+
 | Control | What it does | Range |
 |---|---|---|
 | **font** | Any installed monospace font | installed fonts |
 | **size** | Glyph size in points, times the display's scale. Smaller means more detail. | 6 – 24 pt |
-| **contrast** | Applied to each cell before its glyph is chosen | 0.5 – 2.5 |
-| **bright** | Shifts each cell's brightness | −0.5 – +0.5 |
+| **contrast** | Applied to each cell before its glyph is chosen (on top of auto tone) | 0.5 – 2.5 |
+| **bright** | Shifts each cell's brightness (on top of auto tone) | −0.5 – +0.5 |
 | **speed** | Length of the set transition | 0.5 – 6 s |
-| **shape** | **fill** crops to cover the screen. **fit** letterboxes, with bars that stay black. | fill / fit |
+| **shape** | **auto** keeps the subject whole: the whole picture if it fits, else crops empty background, else bars in the picture's background color. **fill** covers the screen, cropping around the subject. **fit** shows the whole picture. | auto / fill / fit |
+| **tone** | **auto** sets black and white points, midtones and local contrast from the picture, with a faint tint behind dense glyphs. **manual** leaves the picture as it is. | auto / manual |
 | **glow** | **crt** makes glyphs glow like a phosphor screen, with faint scanlines and darker corners | off / crt |
 | **launch at login** | Restores your wallpapers at login (when running `Glyphpaper.app`) | on / off |
 
@@ -122,13 +128,14 @@ Once a wallpaper is live, changing its settings updates it straight away, withou
 
 ## How it works
 
-macOS has no public API for animated wallpapers. Like other live-wallpaper apps, Glyphpaper puts a borderless, click-through window at the desktop level of each screen, behind your icons. Rendering is [wgpu](https://wgpu.rs) on Metal, in two passes:
+macOS has no public API for animated wallpapers. Like other live-wallpaper apps, Glyphpaper puts a borderless, click-through window at the desktop level of each screen, behind your icons. Each picture is read once on the CPU to find its background, its subject and its levels; those set the framing and the tone. Rendering is [wgpu](https://wgpu.rs) on Metal:
 
 ```mermaid
 flowchart LR
   A[Photo / GIF / video] -->|ImageIO · AVFoundation| B[Source texture]
   B -->|compute pass: average 4 × 4 samples per cell| C[Cell colors]
-  C -->|fragment pass: brightness picks a glyph, color tints it| D[Desktop window]
+  C -->|tone pass: levels, midtones, local contrast| T[Glyph density]
+  T -->|fragment pass: density picks a glyph, color tints it| D[Desktop window]
   E[Glyph atlas · ink-sorted ramp] --> D
 ```
 
@@ -145,8 +152,9 @@ The transitions run in the same fragment shader. Settings, copies of your files,
 | `src/gpu.rs`, `src/ascii.wgsl` | ASCII renderer and transitions |
 | `src/atlas.rs` | glyph atlas and ink-sorted ramp |
 | `src/media.rs` | playback timing for stills, GIFs and video |
+| `src/look.rs` | reads a picture: background, subject, levels; framing for each screen shape |
 | `src/panel.rs` | the menu-bar panel ([egui](https://github.com/emilk/egui)) |
-| `src/store.rs` | settings and the app's own files |
+| `src/store.rs` | settings, wallpaper lists and the app's own files |
 | `src/platform/` | all macOS-specific code |
 
 `unsafe` is denied crate-wide and allowed only in `src/platform/macos*.rs`, which wrap AppKit, ImageIO, AVFoundation and ServiceManagement through [objc2](https://github.com/madsmtm/objc2). A Linux or Windows port would add a sibling module there.
