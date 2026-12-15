@@ -1,5 +1,6 @@
 //! Per-screen config + the app's own copies of media and wallpaper stills.
 
+use crate::look::Shape;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,8 +16,10 @@ pub struct Settings {
     pub contrast: f32,
     pub brightness: f32,
     pub transition_secs: f32,
-    /// Letterbox instead of crop.
-    pub fit: bool,
+    /// How the picture meets the screen's shape.
+    pub shape: Shape,
+    /// Levels, midtones and detail picked from the picture; contrast and bright adjust on top.
+    pub auto: bool,
     /// CRT look: glyphs glow, with faint scanlines and darker corners.
     pub crt: bool,
 }
@@ -29,7 +32,8 @@ impl Default for Settings {
             contrast: 1.0,
             brightness: 0.0,
             transition_secs: 2.5,
-            fit: false,
+            shape: Shape::Auto,
+            auto: true,
             crt: false,
         }
     }
@@ -182,7 +186,7 @@ mod tests {
         let mut store = Store::load(dir.clone());
         let e = store.entry("abc");
         e.media = Some(dir.join("media/abc.png"));
-        e.settings.fit = true;
+        e.settings.shape = Shape::Fit;
         e.original_wallpaper = Some("/System/Library/Desktop Pictures/x.heic".into());
         store.save();
 

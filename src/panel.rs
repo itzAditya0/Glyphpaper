@@ -1,6 +1,7 @@
 //! The menu-bar panel: egui on frosted glass, styled like a terminal.
 
 use crate::gpu::{Ascii, Gpu, OFFSCREEN_FORMAT, SURFACE_FORMAT};
+use crate::look::Shape;
 use crate::media::{self, Player};
 use crate::platform;
 use crate::store::{Settings, Store};
@@ -311,7 +312,8 @@ impl Panel {
                 self.renderer.free_texture(&p.id);
             }
             let made = Player::open(path, PREVIEW_SIDE).and_then(|player| {
-                let ascii = Ascii::new(gpu, settings, size, scale)?;
+                let mut ascii = Ascii::new(gpu, settings, size, scale)?;
+                ascii.set_look(player.look);
                 let texture = gpu.texture(
                     "preview",
                     size,
@@ -467,11 +469,18 @@ impl Panel {
             row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
             row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
             row(ui, "shape", |ui| {
-                if ui.add(egui::Button::selectable(!s.fit, "fill")).clicked() {
-                    s.fit = false;
+                for (shape, name) in [(Shape::Auto, "auto"), (Shape::Fill, "fill"), (Shape::Fit, "fit")] {
+                    if ui.add(egui::Button::selectable(s.shape == shape, name)).clicked() {
+                        s.shape = shape;
+                    }
                 }
-                if ui.add(egui::Button::selectable(s.fit, "fit")).clicked() {
-                    s.fit = true;
+            });
+            row(ui, "tone", |ui| {
+                if ui.add(egui::Button::selectable(s.auto, "auto")).clicked() {
+                    s.auto = true;
+                }
+                if ui.add(egui::Button::selectable(!s.auto, "manual")).clicked() {
+                    s.auto = false;
                 }
             });
             row(ui, "glow", |ui| {

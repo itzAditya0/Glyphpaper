@@ -59,7 +59,8 @@ impl Screen {
         let surface = gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let size = window.inner_size();
         let config = gpu.configure(&surface, [size.width, size.height], false);
-        let ascii = Ascii::new(gpu, settings, [config.width, config.height], window.scale_factor() as f32)?;
+        let mut ascii = Ascii::new(gpu, settings, [config.width, config.height], window.scale_factor() as f32)?;
+        ascii.set_look(player.look);
         let native = platform::native_id(monitor);
         Ok(Self {
             id: platform::display_id(native),
@@ -103,6 +104,7 @@ impl Screen {
     /// Swap in new media, transitioning from what's on screen now.
     pub fn replace(&mut self, gpu: &Gpu, player: Player, settings: &Settings, label: &str) -> Result<(), String> {
         self.ascii.snapshot_old(gpu);
+        self.ascii.set_look(player.look);
         self.player = player;
         self.apply_settings(gpu, settings)?;
         self.begin_transition(gpu, label, settings.transition_secs);

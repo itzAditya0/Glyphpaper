@@ -1,5 +1,6 @@
 //! Portable playback pacing; decoding lives in `platform`.
 
+use crate::look::{self, Look};
 use crate::platform;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -62,6 +63,8 @@ pub struct Player {
     clock: Clock,
     /// The current frame hasn't been handed out yet.
     fresh: bool,
+    /// Framing and tone, from the first frame.
+    pub look: Look,
 }
 
 impl Player {
@@ -89,7 +92,9 @@ impl Player {
             }
         };
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        Ok(Self { source, clock, fresh: true })
+        let mut me = Self { source, clock, fresh: true, look: Look::default() };
+        me.look = look::analyze(me.current(), matches!(me.source, Source::Still { .. }));
+        Ok(me)
     }
 
     /// The frame on screen right now, without advancing.
@@ -210,7 +215,7 @@ mod tests {
     fn video_deadline_sees_decoded_frames_without_a_draw() {
         let (tx, rx) = std::sync::mpsc::sync_channel(3);
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false };
+        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false, look: Look::default() };
 
         // Nothing decoded yet: re-check soon rather than never.
         let soon = player.next_deadline().unwrap();
@@ -234,7 +239,7 @@ mod tests {
         // Two 100 ms frames; the clock reads 150 ms.
         let clock = Clock { base: Duration::from_millis(150), since: Some(Instant::now()) };
         let source = Source::Gif { frames: vec![frame(0.1), frame(0.1)], total: 0.2, index: 0 };
-        let mut player = Player { source, clock, fresh: false };
+        let mut player = Player { source, clock, fresh: false, look: Look::default() };
         // Frame 0 is still on screen but over: draw now.
         assert!(player.next_deadline().unwrap() <= Instant::now());
         // Frame 1 is on screen: next change at 200 ms, ~50 ms from now.

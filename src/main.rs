@@ -3,6 +3,7 @@
 
 mod atlas;
 mod gpu;
+mod look;
 mod media;
 mod panel;
 mod platform;
