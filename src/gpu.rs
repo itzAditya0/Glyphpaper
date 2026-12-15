@@ -634,6 +634,24 @@ mod tests {
     }
 
     #[test]
+    fn print_transition_keeps_the_prompt_line_black() {
+        let gpu = Gpu::new();
+        let (w, h) = (320u32, 200u32);
+        // A bright picture: auto tone tints dense cells, which the prompt line must not get.
+        let mut ascii = Ascii::new(&gpu, &Settings::default(), [w, h], 1.0).unwrap();
+        ascii.upload(&gpu, &Frame { width: 8, height: 8, bgra: false, turns: 0, data: vec![240; 8 * 8 * 4], time: 0.0 });
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let tex = gpu.texture("t", [w, h], OFFSCREEN_FORMAT, usage);
+        // Typing the (empty) prompt: nothing is printed yet, so only the cursor may light up.
+        let typing = Transition { kind: 1, seed: 1, progress: 0.25 };
+        ascii.render(&gpu, &tex.create_view(&Default::default()), OFFSCREEN_FORMAT, Some(typing));
+        let out = gpu.read(&tex);
+        let past_cursor = 3 * ascii.cell[0]; // the cursor blinks in column 0
+        let lit = (0..h).flat_map(|y| (past_cursor..w).map(move |x| (x, y)));
+        assert_eq!(lit.filter(|&(x, y)| out[((y * w + x) * 4) as usize..][..3].iter().any(|&c| c > 0)).count(), 0);
+    }
+
+    #[test]
     fn crt_glow_fills_gaps_around_glyphs_and_leaves_black_black() {
         let gpu = Gpu::new();
         let size = [320, 200];

@@ -2,8 +2,10 @@
 
 use crate::look::{self, Look};
 use crate::platform;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The ASCII grid samples ~4 px per cell, so this covers a 6K display and bounds memory.
@@ -66,7 +68,7 @@ pub struct Player {
     /// Framing and tone. A video starts from its first frame's and is refined by `scan`.
     pub look: Look,
     /// A video's look over its whole length, arriving from a background read.
-    scan: Option<Receiver<Look>>,
+    scan: Option<Scan>,
 }
 
 /// A video's frames are read this small for its look...
@@ -76,10 +78,25 @@ const SCAN_EVERY: f64 = 0.4;
 /// ...for at most this many (so the first ~80 s).
 const SCAN_FRAMES: usize = 200;
 
-/// Read a video's look across its length on a background thread.
-fn scan(path: &Path) -> Receiver<Look> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let path = path.to_owned();
+/// A video's whole-length look, set once its scan finishes.
+type Scan = Arc<OnceLock<Look>>;
+
+/// One scan per video file, shared by everything that opens it (the wallpaper and the panel's
+/// preview of it, which reopens each time the panel does).
+// shortcut: keyed by path, so a video edited in place keeps its first scan until restart; key by
+// modified time too if that matters.
+static SCANS: Mutex<BTreeMap<PathBuf, Scan>> = Mutex::new(BTreeMap::new());
+
+/// Read a video's look across its length on a background thread, or join the one already going.
+fn scan(path: &Path) -> Scan {
+    let mut scans = SCANS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(scan) = scans.get(path) {
+        return scan.clone();
+    }
+    let result = Scan::default();
+    scans.insert(path.to_owned(), result.clone());
+    drop(scans);
+    let (out, path) = (result.clone(), path.to_owned());
     let spawned = std::thread::Builder::new().name("glyphpaper-scan".into()).spawn(move || {
         let mut looks = vec![];
         let mut next = 0.0;
@@ -91,13 +108,13 @@ fn scan(path: &Path) -> Receiver<Look> {
             looks.len() < SCAN_FRAMES
         });
         if !looks.is_empty() {
-            let _ = tx.send(look::combine(&looks));
+            let _ = out.set(look::combine(&looks));
         }
     });
     if let Err(e) = spawned {
         eprintln!("glyphpaper: video scan: {e}");
     }
-    rx
+    result
 }
 
 impl Player {
@@ -140,7 +157,7 @@ impl Player {
 
     /// The video's whole-length look, once, when its background read finishes.
     pub fn refined_look(&mut self) -> Option<Look> {
-        let look = self.scan.as_ref()?.try_recv().ok()?;
+        let look = *self.scan.as_ref()?.get()?;
         self.scan = None;
         self.look = look;
         Some(look)
@@ -281,6 +298,13 @@ mod tests {
             *next = None;
         }
         assert_eq!(player.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_video_is_scanned_once_however_often_it_is_opened() {
+        let (a, b) = (Path::new("/nonexistent/glyphpaper-a.mp4"), Path::new("/nonexistent/glyphpaper-b.mp4"));
+        assert!(Arc::ptr_eq(&scan(a), &scan(a)), "the second open joins the first scan");
+        assert!(!Arc::ptr_eq(&scan(a), &scan(b)), "other files get their own");
     }
 
     #[test]

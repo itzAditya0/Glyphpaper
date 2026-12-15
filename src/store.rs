@@ -119,10 +119,19 @@ impl Store {
     }
 
     pub fn load(dir: PathBuf) -> Self {
-        let json: serde_json::Value = fs::read(dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let fresh = || serde_json::Value::Object(Default::default());
+        let json = match fs::read(dir.join("config.json")) {
+            // First launch: nothing saved yet, nothing to report.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(),
+            Err(e) => {
+                eprintln!("glyphpaper: couldn't read config: {e}");
+                fresh()
+            }
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                eprintln!("glyphpaper: ignoring unreadable config: {e}");
+                fresh()
+            }),
+        };
         let mut screens: BTreeMap<String, Entry> = match BTreeMap::deserialize(&json) {
             Ok(s) => s,
             Err(e) => {

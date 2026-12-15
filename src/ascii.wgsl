@@ -199,7 +199,8 @@ fn shown(cell: vec2<u32>) -> Shown {
                 let typed = u32(clamp((t - 0.15) / 0.2, 0.0, 1.0) * f32(u.prompt_len));
                 let printed = floor(clamp((t - 0.35) / 0.65, 0.0, 1.0) * (u.grid.y - 1.0));
                 color = vec3<f32>(1.0);
-                if (row - 1.0 >= printed) {
+                // The prompt line and the rows not printed yet stay plain black: no tint.
+                if (cell.y == 0u || row - 1.0 >= printed) {
                     density = 0.0;
                 }
                 if (cell.y == 0u) {
