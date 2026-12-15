@@ -17,6 +17,8 @@ pub struct Settings {
     pub transition_secs: f32,
     /// Letterbox instead of crop.
     pub fit: bool,
+    /// CRT look: glyphs glow, with faint scanlines and darker corners.
+    pub crt: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +30,7 @@ impl Default for Settings {
             brightness: 0.0,
             transition_secs: 2.5,
             fit: false,
+            crt: false,
         }
     }
 }
