@@ -25,5 +25,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+# The screen saver travels inside the app; the panel installs it.
+./saver/build.sh "$APP/Contents/Resources"
 codesign --force --sign - "$APP"
 echo "built $APP"

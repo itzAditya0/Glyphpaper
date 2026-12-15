@@ -1,6 +1,7 @@
 //! The menu-bar panel: egui on frosted glass, styled like a terminal.
 
 use crate::gpu::{Ascii, Gpu, OFFSCREEN_FORMAT, SURFACE_FORMAT};
+use crate::install::{self, SaverState};
 use crate::look::Shape;
 use crate::media::{self, Player};
 use crate::platform;
@@ -45,6 +46,8 @@ pub enum Action {
     Stop(String),
     Settings { id: String, settings: Settings },
     Login(bool),
+    /// Make Glyphpaper the screen saver (installing or updating it), or put back the old one.
+    Saver(bool),
     Quit,
 }
 
@@ -74,6 +77,10 @@ pub struct Panel {
     fonts: Vec<String>,
     login: bool,
     in_bundle: bool,
+    /// Checked each time the panel opens, and after a change.
+    pub saver: install::SaverState,
+    /// A screen saver change is being applied (it takes a few seconds).
+    pub saver_busy: bool,
     repaint_at: Option<Instant>,
     close: bool,
     /// Lost focus to a click elsewhere: close once the mouse is up, unless a file got dropped.
@@ -137,6 +144,8 @@ impl Panel {
             fonts: platform::monospace_families(),
             login: false,
             in_bundle,
+            saver: install::SaverState::Unavailable,
+            saver_busy: false,
             repaint_at: None,
             close: false,
             closing: false,
@@ -164,6 +173,7 @@ impl Panel {
         self.accent = Color32::from_rgb(r, g, b);
         apply_theme(&self.ctx, self.accent);
         self.login = platform::login_item_enabled();
+        self.saver = install::state();
         if let Some(rect) = anchor {
             let w = self.window.outer_size().width as f64;
             let x = rect.position.x + rect.size.width as f64 / 2.0 - w / 2.0;
@@ -591,6 +601,24 @@ impl Panel {
             if s != before {
                 actions.push(Action::Settings { id: m.id.clone(), settings: s });
             }
+            row(ui, "saver", |ui| {
+                let enabled = self.saver != SaverState::Unavailable && !self.saver_busy;
+                let on = matches!(self.saver, SaverState::On | SaverState::Outdated);
+                let hover = "your wallpapers as the screen saver: each display shows its own";
+                let off_button = ui.add_enabled(enabled, egui::Button::selectable(!on, "off"));
+                let on_button = ui.add_enabled(enabled, egui::Button::selectable(on, "on"));
+                if off_button.on_disabled_hover_text("available when running Glyphpaper.app").clicked() && on {
+                    actions.push(Action::Saver(false));
+                }
+                if on_button.on_hover_text(hover).clicked() && !on {
+                    actions.push(Action::Saver(true));
+                }
+                if self.saver_busy {
+                    ui.label(RichText::new("applying…").small().weak());
+                } else if self.saver == SaverState::Outdated && ui.add(egui::Button::new("update").small()).clicked() {
+                    actions.push(Action::Saver(true));
+                }
+            });
             ui.add_space(12.0);
 
             // actions
