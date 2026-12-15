@@ -124,7 +124,8 @@ pub fn spawn_video(path: &Path, max_side: u32) -> Receiver<Frame> {
             let mut offset = 0.0;
             loop {
                 // Each pass allocates a fresh asset + reader; drain them before the next loop.
-                match objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, max_side, &tx)) {
+                let mut send = |f: Frame| tx.send(f).is_ok();
+                match objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, max_side, &mut send)) {
                     Ok(Some(duration)) if duration > 0.0 => offset += duration,
                     Ok(_) => return, // receiver gone, or a zero-length file
                     Err(e) => {
@@ -138,13 +139,14 @@ pub fn spawn_video(path: &Path, max_side: u32) -> Receiver<Frame> {
     rx
 }
 
-/// Decode the whole file once. Returns its duration, or `None` once the receiver is dropped.
-fn decode_pass(
-    path: &Path,
-    offset: f64,
-    max_side: u32,
-    tx: &std::sync::mpsc::SyncSender<Frame>,
-) -> Result<Option<f64>, String> {
+/// Decode the whole file once, small, on this thread, handing each frame to `each` until it
+/// returns false. For reading a video's content, not for playback.
+pub fn scan_video(path: &Path, max_side: u32, each: &mut dyn FnMut(Frame) -> bool) -> Result<(), String> {
+    objc2::rc::autoreleasepool(|_| decode_pass(path, 0.0, max_side, each)).map(|_| ())
+}
+
+/// Decode the whole file once. Returns its duration, or `None` once `each` says stop.
+fn decode_pass(path: &Path, offset: f64, max_side: u32, each: &mut dyn FnMut(Frame) -> bool) -> Result<Option<f64>, String> {
     let url = NSURL::from_file_path(path).ok_or("bad path")?;
     // SAFETY: every object below is created and used on this thread only, and each call gets
     // valid, correctly typed arguments. We check `canAddOutput` so AVFoundation never throws.
@@ -194,7 +196,7 @@ fn decode_pass(
                 Some(None) => continue,
                 Some(Some(frame)) => {
                     frames += 1;
-                    if tx.send(frame).is_err() {
+                    if !each(frame) {
                         return Ok(None);
                     }
                 }

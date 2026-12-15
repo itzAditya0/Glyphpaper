@@ -3,6 +3,7 @@
 
 mod atlas;
 mod gpu;
+mod look;
 mod media;
 mod panel;
 mod platform;
@@ -12,9 +13,10 @@ mod store;
 use egui_winit::winit;
 use panel::{Action, MonitorInfo, Panel};
 use screens::Screen;
-use std::path::Path;
+use std::hash::BuildHasher;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use store::Store;
+use store::{Item, Store};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
@@ -105,15 +107,39 @@ impl App {
         }
     }
 
-    fn apply(&mut self, el: &ActiveEventLoop, id: &str, path: &Path) -> Result<(), String> {
+    /// Copy the user's files in and add them to the screen's list; returns their indices.
+    /// Files that can't be used are reported, the rest still get added.
+    fn import(&mut self, id: &str, paths: &[PathBuf]) -> Vec<usize> {
+        let mut added = vec![];
+        for path in paths {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if !media::is_supported(path) {
+                self.report(format!("can't use {name}: pick a photo, video or gif"));
+                continue;
+            }
+            match self.store.import_media(id, path) {
+                Ok(copy) => {
+                    let entry = self.store.entry(id);
+                    entry.playlist.push(Item { path: copy, name });
+                    added.push(entry.playlist.len() - 1);
+                }
+                Err(e) => self.report(e),
+            }
+        }
+        self.store.save();
+        added
+    }
+
+    /// Show playlist item `index` on screen `id`, transitioning from what's there now.
+    fn show(&mut self, el: &ActiveEventLoop, id: &str, index: usize) -> Result<(), String> {
         let (_, monitor) = Self::monitors(el)
             .into_iter()
             .find(|(m, _)| m == id)
             .ok_or("that display is no longer connected")?;
-        let media = self.store.import_media(id, path)?;
-        let player = media::Player::open(&media, media::MAX_SIDE).inspect_err(|_| self.store.remove_owned(Some(&media)))?;
+        let item = self.store.entry(id).playlist.get(index).cloned().ok_or("that wallpaper is gone")?;
+        let player = media::Player::open(&item.path, media::MAX_SIDE)?;
         let settings = self.store.settings(id);
-        let label = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let label = item.name;
 
         if let Some(screen) = self.screens.iter_mut().find(|s| s.id == id) {
             screen.replace(&self.gpu, player, &settings, &label)?;
@@ -143,17 +169,75 @@ impl App {
                 }
             }
         }
-        let old = self.store.entry(id).media.replace(media);
-        self.store.remove_owned(old.as_deref());
+        let entry = self.store.entry(id);
+        entry.media = Some(item.path);
+        entry.shown_at = store::unix_now();
         self.store.save();
         Ok(())
+    }
+
+    /// Add files and show the first; one that won't open is dropped from the list again.
+    fn set(&mut self, el: &ActiveEventLoop, id: &str, paths: &[PathBuf], show: bool) -> Result<(), String> {
+        let added = self.import(id, paths);
+        let Some(&first) = added.first() else { return Ok(()) };
+        if !show {
+            return Ok(());
+        }
+        self.show(el, id, first).inspect_err(|_| {
+            let item = self.store.entry(id).playlist.remove(first);
+            self.store.remove_owned(Some(&item.path));
+            self.store.save();
+        })
+    }
+
+    /// Take a wallpaper off the list; if it's on screen, move to another (or stop).
+    fn remove(&mut self, el: &ActiveEventLoop, id: &str, index: usize) -> Result<(), String> {
+        let entry = self.store.entry(id);
+        if index >= entry.playlist.len() {
+            return Ok(());
+        }
+        let on_screen = entry.current() == Some(index);
+        let item = entry.playlist.remove(index);
+        let left = entry.playlist.len();
+        let live = self.screens.iter().any(|s| s.id == id);
+        let result = match (on_screen, live, left) {
+            (false, ..) => Ok(()),
+            (true, false, _) => {
+                self.store.entry(id).media = None;
+                Ok(())
+            }
+            (true, true, 0) => self.stop(id),
+            (true, true, _) => self.show(el, id, index % left),
+        };
+        self.store.remove_owned(Some(&item.path));
+        self.store.save();
+        result
+    }
+
+    /// Screens whose next wallpaper is due, and when the next one after that will be.
+    fn rotation(&self) -> (Vec<(String, usize)>, Option<Instant>) {
+        let now = store::unix_now();
+        let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+        let mut due = vec![];
+        let mut wake: Option<Instant> = None;
+        for screen in &self.screens {
+            let Some(entry) = self.store.screens.get(&screen.id) else { continue };
+            let Some(at) = entry.rotate_due() else { continue };
+            if at <= now {
+                due.extend(entry.next(random).map(|i| (screen.id.clone(), i)));
+            } else {
+                let t = Instant::now() + Duration::from_secs(at - now);
+                wake = Some(wake.map_or(t, |w| w.min(t)));
+            }
+        }
+        (due, wake)
     }
 
     fn stop(&mut self, id: &str) -> Result<(), String> {
         let native = self.screens.iter().find(|s| s.id == id).map(|s| s.native);
         self.screens.retain(|s| s.id != id);
-        let media = self.store.entry(id).media.take();
-        self.store.remove_owned(media.as_deref());
+        // The file stays in the list, so the wallpaper can come back.
+        self.store.entry(id).media = None;
         let result = match native {
             // Not live on this screen, so macOS already shows something else.
             None => Ok(()),
@@ -199,11 +283,27 @@ impl App {
     fn handle(&mut self, el: &ActiveEventLoop, actions: Vec<Action>) {
         for action in actions {
             let result = match action {
-                Action::Set { id, path } => self.apply(el, &id, &path).map(|_| {
+                Action::Set { id, path } => self.set(el, &id, &[path], true).map(|_| {
                     if let Some(p) = &mut self.panel {
                         p.pending.remove(&id);
                     }
                 }),
+                Action::Add { id, paths } => {
+                    let live = self.screens.iter().any(|s| s.id == id);
+                    self.set(el, &id, &paths, !live)
+                }
+                Action::Pick { id, index } => self.show(el, &id, index),
+                Action::Remove { id, index } => self.remove(el, &id, index),
+                Action::Rotation { id, mins, shuffle } => {
+                    let entry = self.store.entry(&id);
+                    if entry.rotate_mins != mins {
+                        // Count the new interval from now, not from when this one went up.
+                        entry.shown_at = store::unix_now();
+                    }
+                    (entry.rotate_mins, entry.shuffle) = (mins, shuffle);
+                    self.store.save();
+                    Ok(())
+                }
                 Action::Stop(id) => self.stop(&id),
                 Action::Settings { id, settings } => {
                     self.store.entry(&id).settings = settings.clone();
@@ -292,12 +392,20 @@ impl ApplicationHandler<UserEvent> for App {
             self.sync_screens(el);
             self.next_poll = now + MONITOR_POLL;
         }
+        let (due, next_rotation) = self.rotation();
+        for (id, index) in due {
+            if let Err(e) = self.show(el, &id, index) {
+                // Don't retry every wakeup; try the one after next time round.
+                self.store.entry(&id).shown_at = store::unix_now();
+                self.report(format!("couldn't change the wallpaper: {e}"));
+            }
+        }
         for i in 0..self.screens.len() {
             if self.screens[i].still_due.is_some_and(|t| t <= now) {
                 self.export_still(i);
             }
         }
-        let mut wake = self.next_poll;
+        let mut wake = next_rotation.map_or(self.next_poll, |t| t.min(self.next_poll));
         for screen in &mut self.screens {
             for t in [screen.next_deadline(), screen.still_due].into_iter().flatten() {
                 // Fresh clock: "due now" deadlines are built after `now`, so `t <= now` would

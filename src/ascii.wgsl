@@ -1,4 +1,4 @@
-// Glyphpaper: cell-average compute pass + glow compute pass + ASCII/transition fragment pass.
+// Glyphpaper: cell-average + tone compute passes, glow compute pass, ASCII/transition fragment pass.
 
 struct Uniforms {
     surface: vec2<f32>,    // target size, px
@@ -16,11 +16,18 @@ struct Uniforms {
     transitioning: u32,
     turns: u32,            // clockwise quarter turns that show the source upright
     crt: u32,              // 1 = glow, scanlines and vignette
+    black: f32,            // luma levels -> glyph density
+    white: f32,
+    gamma: f32,            // midtones, after levels
+    detail: f32,           // local contrast
+    pad: vec4<f32>,        // bar color
+    feather: vec4<f32>,    // fade at the picture's left, top, right, bottom edges (source uv)
+    fill: f32,             // tint behind glyphs, share of their color at full density
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-// ---------- cell pass: average the source under each cell ----------
+// ---------- cell pass: average the source under each cell (rgb = color, a = luma) ----------
 
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
@@ -43,23 +50,70 @@ fn cells(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let origin = floor((u.surface - u.grid * u.cell) * 0.5);
     var sum = vec3<f32>(0.0);
-    var n = 0.0;
     for (var j = 0u; j < 4u; j++) {
         for (var i = 0u; i < 4u; i++) {
             let sub = (vec2<f32>(f32(i), f32(j)) + 0.5) / 4.0;
             let px = origin + (vec2<f32>(id.xy) + sub) * u.cell;
             let suv = (px / u.surface) * u.uv_scale + u.uv_offset;
-            if (all(suv >= vec2<f32>(0.0)) && all(suv <= vec2<f32>(1.0))) {
-                sum += textureSampleLevel(src, src_sampler, stored_uv(suv), 0.0).rgb;
-                n += 1.0;
-            }
+            sum += mix(u.pad.rgb, textureSampleLevel(src, src_sampler, stored_uv(clamp(suv, vec2<f32>(0.0), vec2<f32>(1.0))), 0.0).rgb, inside(suv));
         }
     }
-    var c = vec3<f32>(0.0); // letterbox stays black whatever the brightness
-    if (n > 0.0) {
-        c = clamp((sum / n - 0.5) * u.contrast + 0.5 + u.brightness, vec3<f32>(0.0), vec3<f32>(1.0));
+    let c = sum / 16.0;
+    textureStore(cells_out, vec2<i32>(id.xy), vec4<f32>(c, luma(c)));
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// 1 inside the picture, 0 in the bars, fading over `feather` where a picture edge meets a bar.
+fn inside(suv: vec2<f32>) -> f32 {
+    let d = vec4<f32>(suv, 1.0 - suv); // distance to the left, top, right, bottom edges
+    var k = 1.0;
+    for (var e = 0u; e < 4u; e++) {
+        if (u.feather[e] > 0.0) {
+            k *= smoothstep(0.0, u.feather[e], d[e]);
+        } else {
+            k *= step(0.0, d[e]);
+        }
     }
-    textureStore(cells_out, vec2<i32>(id.xy), vec4<f32>(c, 1.0));
+    return k;
+}
+
+// ---------- tone pass: levels, midtones, local contrast and the sliders -> glyph density ----------
+
+@group(0) @binding(12) var raw_in: texture_2d<f32>;
+@group(0) @binding(13) var toned_out: texture_storage_2d<rgba8unorm, write>;
+
+fn leveled(l: f32) -> f32 {
+    return pow(clamp((l - u.black) / max(u.white - u.black, 1e-3), 0.0, 1.0), u.gamma);
+}
+
+@compute @workgroup_size(8, 8)
+fn tone(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (f32(id.x) >= u.grid.x || f32(id.y) >= u.grid.y) {
+        return;
+    }
+    let here = vec2<i32>(id.xy);
+    let raw = textureLoad(raw_in, here, 0);
+    var d = leveled(raw.a);
+    if (u.detail > 0.0) {
+        // Push away from the 5x5 neighborhood: faces and folds read at glyph scale.
+        let last = vec2<i32>(u.grid) - 1;
+        var sum = 0.0;
+        for (var j = -2; j <= 2; j++) {
+            for (var i = -2; i <= 2; i++) {
+                sum += leveled(textureLoad(raw_in, clamp(here + vec2<i32>(i, j), vec2<i32>(0), last), 0).a);
+            }
+        }
+        d += u.detail * (d - sum / 25.0);
+    }
+    d = (d - 0.5) * u.contrast + 0.5 + u.brightness;
+    // At or under the black point stays blank whatever the sliders say: bars, background.
+    d = clamp(d, 0.0, 1.0) * step(0.004, leveled(raw.a));
+    // Full-strength hue: glyph density already carries the brightness.
+    let color = min(raw.rgb / max(max(raw.r, max(raw.g, raw.b)), 0.06), vec3<f32>(1.0));
+    textureStore(toned_out, here, vec4<f32>(color, d));
 }
 
 // ---------- ASCII pass ----------
@@ -80,9 +134,8 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn ramp_glyph(c: vec3<f32>) -> u32 {
-    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return glyphs[min(u32(luma * f32(RAMP_LEN)), RAMP_LEN - 1u)];
+fn ramp_glyph(density: f32) -> u32 {
+    return glyphs[min(u32(density * f32(RAMP_LEN)), RAMP_LEN - 1u)];
 }
 
 fn hash(x: u32) -> u32 {
@@ -99,16 +152,20 @@ fn rand(a: u32, b: u32) -> f32 {
 struct Shown {
     glyph: u32,
     color: vec3<f32>,
+    density: f32,
 };
 
 fn shown(cell: vec2<u32>) -> Shown {
-    let new_color = textureLoad(cells_in, cell, 0).rgb;
-    var glyph = ramp_glyph(new_color);
+    let new_cell = textureLoad(cells_in, cell, 0);
+    let new_color = new_cell.rgb;
+    var glyph = ramp_glyph(new_cell.a);
     var color = new_color;
+    var density = new_cell.a;
 
     if (u.transitioning == 1u) {
         let old_cell = vec2<u32>((vec2<f32>(cell) + 0.5) / u.grid * vec2<f32>(textureDimensions(old_in)));
-        let old_color = textureLoad(old_in, old_cell, 0).rgb;
+        let old = textureLoad(old_in, old_cell, 0);
+        let old_color = old.rgb;
         let id = cell.y * 65536u + cell.x;
         let t = u.progress;
         if (u.kind == 0u) {
@@ -116,9 +173,11 @@ fn shown(cell: vec2<u32>) -> Shown {
             let start = rand(id, 1u) * 0.6;
             let end = start + 0.15 + rand(id, 2u) * 0.25;
             if (t < start) {
-                glyph = ramp_glyph(old_color);
+                glyph = ramp_glyph(old.a);
                 color = old_color;
+                density = old.a;
             } else if (t < end) {
+                density = 0.0;
                 let tick = u32(u.time * 20.0);
                 glyph = glyphs[1u + u32(rand(id, tick + 3u) * f32(RAMP_LEN - 1u))];
                 color = max(mix(old_color, new_color, (t - start) / (end - start)), vec3<f32>(0.3));
@@ -130,14 +189,19 @@ fn shown(cell: vec2<u32>) -> Shown {
             if (t < 0.15) {
                 if (row < t / 0.15 * u.grid.y) {
                     glyph = BLANK;
+                    density = 0.0;
                 } else {
-                    glyph = ramp_glyph(old_color);
+                    glyph = ramp_glyph(old.a);
                     color = old_color;
+                    density = old.a;
                 }
             } else {
                 let typed = u32(clamp((t - 0.15) / 0.2, 0.0, 1.0) * f32(u.prompt_len));
                 let printed = floor(clamp((t - 0.35) / 0.65, 0.0, 1.0) * (u.grid.y - 1.0));
                 color = vec3<f32>(1.0);
+                if (row - 1.0 >= printed) {
+                    density = 0.0;
+                }
                 if (cell.y == 0u) {
                     if (cell.x < typed) {
                         glyph = glyphs[RAMP_LEN + cell.x];
@@ -156,12 +220,17 @@ fn shown(cell: vec2<u32>) -> Shown {
             }
         }
     }
-    return Shown(glyph, color);
+    return Shown(glyph, color, density);
 }
 
 // Glyph density already carries brightness, so glyphs are drawn in the cell's hue at full strength.
 fn vivid(c: vec3<f32>) -> vec3<f32> {
     return min(c / max(max(c.r, max(c.g, c.b)), 0.25), vec3<f32>(1.0));
+}
+
+// The faint cell background behind a glyph: brighter cells glow through their gaps.
+fn tint(density: f32) -> f32 {
+    return u.fill * density * density;
 }
 
 // ---------- glow pass: what each cell shows, for the CRT glow ----------
@@ -198,6 +267,7 @@ fn glow(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         c = vivid(s.color) * ink / max(n, 1.0);
     }
+    c += vivid(s.color) * tint(s.density);
     textureStore(glow_out, vec2<i32>(id.xy), vec4<f32>(c, 1.0));
     var code = s.glyph;
     if (s.glyph == SOLID) {
@@ -288,6 +358,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         c = vivid(s.color) * ink;
     }
+    c = max(c, vivid(s.color) * tint(s.density));
     if (u.crt == 1u) {
         c = crt(c, p, pos.xy);
     }

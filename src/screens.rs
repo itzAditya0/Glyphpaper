@@ -59,7 +59,8 @@ impl Screen {
         let surface = gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let size = window.inner_size();
         let config = gpu.configure(&surface, [size.width, size.height], false);
-        let ascii = Ascii::new(gpu, settings, [config.width, config.height], window.scale_factor() as f32)?;
+        let mut ascii = Ascii::new(gpu, settings, [config.width, config.height], window.scale_factor() as f32)?;
+        ascii.set_look(player.look);
         let native = platform::native_id(monitor);
         Ok(Self {
             id: platform::display_id(native),
@@ -103,6 +104,7 @@ impl Screen {
     /// Swap in new media, transitioning from what's on screen now.
     pub fn replace(&mut self, gpu: &Gpu, player: Player, settings: &Settings, label: &str) -> Result<(), String> {
         self.ascii.snapshot_old(gpu);
+        self.ascii.set_look(player.look);
         self.player = player;
         self.apply_settings(gpu, settings)?;
         self.begin_transition(gpu, label, settings.transition_secs);
@@ -169,6 +171,13 @@ impl Screen {
         };
         if let Some(picture) = self.player.poll() {
             self.ascii.upload(gpu, picture);
+        }
+        if let Some(look) = self.player.refined_look() {
+            self.ascii.set_look(look);
+            // The lock-screen still should match; once the transition is over, re-export.
+            if self.running.is_none() {
+                self.still_due = Some(Instant::now() + Duration::from_secs(1));
+            }
         }
         let mut transition = None;
         if let Some(r) = &mut self.running {

@@ -1,6 +1,7 @@
 //! One shared wgpu device, and an `Ascii` renderer per wallpaper (plus one for the panel preview).
 
 use crate::atlas::{self, RAMP_LEN};
+use crate::look::{self, Look};
 use crate::media::Frame;
 use crate::store::Settings;
 use bytemuck::{Pod, Zeroable};
@@ -22,6 +23,7 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     cells: wgpu::ComputePipeline,
+    tone: wgpu::ComputePipeline,
     glow: wgpu::ComputePipeline,
     ascii_surface: wgpu::RenderPipeline,
     ascii_offscreen: wgpu::RenderPipeline,
@@ -50,7 +52,7 @@ impl Gpu {
                 cache: None,
             })
         };
-        let (cells, glow) = (compute("cells"), compute("glow"));
+        let (cells, tone, glow) = (compute("cells"), compute("tone"), compute("glow"));
         let ascii = |format: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ascii"),
@@ -81,7 +83,7 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { instance, adapter, device, queue, cells, glow, ascii_surface, ascii_offscreen, sampler }
+        Self { instance, adapter, device, queue, cells, tone, glow, ascii_surface, ascii_offscreen, sampler }
     }
 
     /// Configure a window surface. `transparent` keeps alpha for the glass panel.
@@ -213,12 +215,10 @@ pub fn grid(size: [u32; 2], cell: [u32; 2]) -> [u32; 2] {
     [(size[0] / cell[0]).max(1), (size[1] / cell[1]).max(1)]
 }
 
-/// Maps target uv to source uv: fill crops the source to cover, fit letterboxes it.
-pub fn uv_transform(src: [u32; 2], dst: [u32; 2], fit: bool) -> ([f32; 2], [f32; 2]) {
-    let r = (dst[0] as f32 / dst[1] as f32) / (src[0] as f32 / src[1] as f32);
-    let scale = if (r > 1.0) != fit { [1.0, 1.0 / r] } else { [r, 1.0] };
-    (scale, [(1.0 - scale[0]) / 2.0, (1.0 - scale[1]) / 2.0])
-}
+/// Local contrast under auto tone.
+const DETAIL: f32 = 0.6;
+/// Auto tone's tint behind glyphs: bright areas read bright without hiding the characters.
+const FILL: f32 = 0.12;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -240,6 +240,19 @@ struct Uniforms {
     turns: u32,
     /// 1 = CRT glow, scanlines and vignette.
     crt: u32,
+    /// Luma levels and midtone gamma that turn a cell's light into glyph density.
+    black: f32,
+    white: f32,
+    gamma: f32,
+    /// Local contrast: how much a cell's density is pushed away from its neighborhood's.
+    detail: f32,
+    /// Bar color (rgb, a unused).
+    pad: [f32; 4],
+    /// Fade width at the picture's left, top, right and bottom edges (source uv).
+    feather: [f32; 4],
+    /// Tint behind each glyph, as a share of its color at full density.
+    fill: f32,
+    _align: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +270,9 @@ pub struct Ascii {
     cell: [u32; 2],
     grid: [u32; 2],
     atlas: Option<wgpu::Texture>,
+    /// Each cell's average color and luma, before toning.
+    raw: wgpu::Texture,
+    /// rgb = color, a = glyph density.
     cells: wgpu::Texture,
     /// How bright each cell looks on screen, for the CRT bloom.
     glow: wgpu::Texture,
@@ -266,6 +282,8 @@ pub struct Ascii {
     source: Option<wgpu::Texture>,
     /// `Frame::turns` of `source`.
     turns: u32,
+    /// What the analysis found in the current media.
+    look: Look,
     glyphs: wgpu::Buffer,
     uniforms: wgpu::Buffer,
     prompt_len: u32,
@@ -290,12 +308,14 @@ impl Ascii {
             cell: [1, 1],
             grid: [1, 1],
             atlas: None,
+            raw: gpu.texture("raw", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             cells: gpu.texture("cells", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             glow: gpu.texture("glow", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             shown: gpu.texture("shown", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             old: gpu.texture("old", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             source: None,
             turns: 0,
+            look: Look::default(),
             glyphs: buffer("glyphs", ((RAMP_LEN + MAX_PROMPT) * 4) as u64, wgpu::BufferUsages::STORAGE),
             uniforms: buffer("uniforms", size_of::<Uniforms>() as u64, wgpu::BufferUsages::UNIFORM),
             prompt_len: 0,
@@ -328,6 +348,7 @@ impl Ascii {
         let grid = grid(size, self.cell);
         if grid != self.grid {
             self.grid = grid;
+            self.raw = gpu.texture("raw", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
             self.cells = gpu.texture("cells", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
             self.glow = gpu.texture("glow", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
             self.shown = gpu.texture("shown", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
@@ -371,6 +392,12 @@ impl Ascii {
         tex
     }
 
+    /// Frame and tone by this analysis from now on (call when the media changes).
+    pub fn set_look(&mut self, look: Look) {
+        self.look = look;
+        self.cells_dirty = true;
+    }
+
     pub fn upload(&mut self, gpu: &Gpu, frame: &Frame) {
         self.source = Some(Self::source_texture(gpu, frame, self.source.as_ref()));
         self.turns = frame.turns.into();
@@ -389,7 +416,8 @@ impl Ascii {
     pub fn old_from_frame(&mut self, gpu: &Gpu, frame: &Frame) {
         let src = Self::source_texture(gpu, frame, None);
         self.old = gpu.texture("old", self.grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
-        let u = self.uniforms_for([frame.width, frame.height], frame.turns.into(), None);
+        let look = look::analyze(frame);
+        let u = self.uniforms_for([frame.width, frame.height], frame.turns.into(), &look, None);
         gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         self.encode_cells(gpu, &mut enc, &src, &self.old);
@@ -408,16 +436,17 @@ impl Ascii {
         }
     }
 
-    fn uniforms_for(&self, src: [u32; 2], turns: u32, t: Option<Transition>) -> Uniforms {
-        // Fill/fit by the upright shape: a quarter turn swaps width and height.
+    fn uniforms_for(&self, src: [u32; 2], turns: u32, look: &Look, t: Option<Transition>) -> Uniforms {
+        // Frame by the upright shape: a quarter turn swaps width and height.
         let upright = if turns % 2 == 1 { [src[1], src[0]] } else { src };
-        let (uv_scale, uv_offset) = uv_transform(upright, self.size, self.settings.fit);
+        let view = look::view(look, upright, self.size, self.settings.shape);
+        let auto = self.settings.auto;
         Uniforms {
             surface: [self.size[0] as f32, self.size[1] as f32],
             cell: [self.cell[0] as f32, self.cell[1] as f32],
             grid: [self.grid[0] as f32, self.grid[1] as f32],
-            uv_scale,
-            uv_offset,
+            uv_scale: view.scale,
+            uv_offset: view.offset,
             contrast: self.settings.contrast,
             brightness: self.settings.brightness,
             // Wrapped: an f32 of seconds since launch gets too coarse for 20 Hz after ~6 days.
@@ -429,29 +458,52 @@ impl Ascii {
             transitioning: t.is_some() as u32,
             turns,
             crt: self.settings.crt as u32,
+            black: if auto { look.black } else { 0.0 },
+            white: if auto { look.white } else { 1.0 },
+            gamma: if auto { look.gamma } else { 1.0 },
+            detail: if auto { DETAIL } else { 0.0 },
+            pad: [look.pad[0], look.pad[1], look.pad[2], 0.0],
+            feather: view.feather,
+            fill: if auto { FILL } else { 0.0 },
+            _align: [0.0; 3],
         }
     }
 
+    /// Average the source under each cell into `raw`, then tone that into `out`.
     fn encode_cells(&self, gpu: &Gpu, enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, out: &wgpu::Texture) {
-        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let (src, raw, out) = (view(src), view(&self.raw), view(out));
+        let cells = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cells"),
             layout: &gpu.cells.get_bind_group_layout(0),
             entries: &[
                 entry(0, self.uniforms.as_entire_binding()),
-                entry(1, wgpu::BindingResource::TextureView(&src.create_view(&Default::default()))),
+                entry(1, wgpu::BindingResource::TextureView(&src)),
                 entry(2, wgpu::BindingResource::Sampler(&gpu.sampler)),
-                entry(3, wgpu::BindingResource::TextureView(&out.create_view(&Default::default()))),
+                entry(3, wgpu::BindingResource::TextureView(&raw)),
+            ],
+        });
+        let tone = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tone"),
+            layout: &gpu.tone.get_bind_group_layout(0),
+            entries: &[
+                entry(0, self.uniforms.as_entire_binding()),
+                entry(12, wgpu::BindingResource::TextureView(&raw)),
+                entry(13, wgpu::BindingResource::TextureView(&out)),
             ],
         });
         let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&gpu.cells);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(self.grid[0].div_ceil(8), self.grid[1].div_ceil(8), 1);
+        let groups = (self.grid[0].div_ceil(8), self.grid[1].div_ceil(8));
+        for (pipeline, bind) in [(&gpu.cells, &cells), (&gpu.tone, &tone)] {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        }
     }
 
     pub fn render(&mut self, gpu: &Gpu, target: &wgpu::TextureView, format: wgpu::TextureFormat, t: Option<Transition>) {
         let src_size = self.source.as_ref().map_or([1, 1], |s| [s.width(), s.height()]);
-        gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(src_size, self.turns, t)));
+        gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(src_size, self.turns, &self.look, t)));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         if std::mem::take(&mut self.cells_dirty)
             && let Some(src) = &self.source
@@ -536,25 +588,13 @@ fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::Shape;
 
     #[test]
-    fn grid_and_fill_fit_math() {
+    fn grid_math() {
         // MacBook Air 13" @2x with 12x24 px cells: whole cells only.
         assert_eq!(grid([2560, 1664], [12, 24]), [213, 69]);
         assert_eq!(grid([5, 5], [12, 24]), [1, 1]);
-
-        let wide_screen = [2560, 1440];
-        let portrait = [1080, 1920];
-        // Fill: portrait video on a wide screen keeps full width and crops top/bottom.
-        let (s, o) = uv_transform(portrait, wide_screen, false);
-        assert_eq!(s[0], 1.0);
-        assert!(s[1] < 1.0 && (o[1] - (1.0 - s[1]) / 2.0).abs() < 1e-6);
-        // Fit: same input shows full height and letterboxes left/right (uv x goes outside 0..1).
-        let (s, o) = uv_transform(portrait, wide_screen, true);
-        assert_eq!(s[1], 1.0);
-        assert!(s[0] > 1.0 && o[0] < 0.0);
-        // Same aspect: identity either way.
-        assert_eq!(uv_transform([100, 50], [200, 100], false), ([1.0, 1.0], [0.0, 0.0]));
     }
 
     #[test]
@@ -601,7 +641,7 @@ mod tests {
         let (w, h) = (64u32, 64u32);
         let data: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
         let render = |crt: bool| {
-            let mut ascii = Ascii::new(&gpu, &Settings { crt, ..Settings::default() }, size, 1.0).unwrap();
+            let mut ascii = Ascii::new(&gpu, &Settings { crt, shape: Shape::Fill, auto: false, ..Settings::default() }, size, 1.0).unwrap();
             ascii.upload(&gpu, &Frame { width: w, height: h, bgra: false, turns: 0, data: data.clone(), time: 0.0 });
             ascii.export(&gpu)
         };

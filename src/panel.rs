@@ -1,6 +1,7 @@
 //! The menu-bar panel: egui on frosted glass, styled like a terminal.
 
 use crate::gpu::{Ascii, Gpu, OFFSCREEN_FORMAT, SURFACE_FORMAT};
+use crate::look::Shape;
 use crate::media::{self, Player};
 use crate::platform;
 use crate::store::{Settings, Store};
@@ -33,7 +34,14 @@ pub struct MonitorInfo {
 }
 
 pub enum Action {
+    /// Show this file now (and keep it in the list).
     Set { id: String, path: PathBuf },
+    /// Add files to the list without changing what's on screen (unless nothing is).
+    Add { id: String, paths: Vec<PathBuf> },
+    /// Show list item `index` now.
+    Pick { id: String, index: usize },
+    Remove { id: String, index: usize },
+    Rotation { id: String, mins: u32, shuffle: bool },
     Stop(String),
     Settings { id: String, settings: Settings },
     Login(bool),
@@ -72,6 +80,10 @@ pub struct Panel {
     closing: bool,
     /// Logical height the content wants; the window follows it.
     content_h: f32,
+    /// Files dropped since the last frame: one previews, several go straight to the list.
+    dropped: Vec<PathBuf>,
+    /// Show the minutes field even when the interval matches a preset.
+    custom_rotation: bool,
 }
 
 impl Panel {
@@ -129,6 +141,8 @@ impl Panel {
             close: false,
             closing: false,
             content_h: 0.0,
+            dropped: vec![],
+            custom_rotation: false,
         })
     }
 
@@ -191,7 +205,8 @@ impl Panel {
             }
             WindowEvent::DroppedFile(path) => {
                 self.closing = false;
-                self.choose(path.clone());
+                self.dropped.push(path.clone());
+                self.window.request_redraw();
             }
             WindowEvent::CloseRequested => self.hide(),
             _ => {}
@@ -229,6 +244,12 @@ impl Panel {
         }
 
         let mut actions = vec![];
+        let dropped = std::mem::take(&mut self.dropped);
+        match (dropped.len(), &self.selected) {
+            (0, _) | (_, None) => {}
+            (1, _) => self.choose(dropped.into_iter().next().unwrap()),
+            (_, Some(id)) => actions.push(Action::Add { id: id.clone(), paths: dropped }),
+        }
         let raw = self.state.take_egui_input(&self.window);
         let ctx = self.ctx.clone();
         let output = ctx.run_ui(raw, |ui| self.ui(ui, monitors, store, &mut actions));
@@ -311,7 +332,8 @@ impl Panel {
                 self.renderer.free_texture(&p.id);
             }
             let made = Player::open(path, PREVIEW_SIDE).and_then(|player| {
-                let ascii = Ascii::new(gpu, settings, size, scale)?;
+                let mut ascii = Ascii::new(gpu, settings, size, scale)?;
+                ascii.set_look(player.look);
                 let texture = gpu.texture(
                     "preview",
                     size,
@@ -341,6 +363,10 @@ impl Panel {
         }
         if let Some(frame) = p.player.poll() {
             p.ascii.upload(gpu, frame);
+            p.dirty = true;
+        }
+        if let Some(look) = p.player.refined_look() {
+            p.ascii.set_look(look);
             p.dirty = true;
         }
         if std::mem::take(&mut p.dirty) {
@@ -437,13 +463,85 @@ impl Panel {
             let file = pending.as_ref().or(store.screens.get(&m.id).and_then(|e| e.media.as_ref()));
             let (name, state) = match (&pending, file) {
                 (Some(p), _) => (file_name(p), "not set yet"),
-                (None, Some(p)) if live => (file_name(p), "live"),
+                (None, Some(p)) if live => {
+                    let entry = store.screens.get(&m.id);
+                    let item = entry.and_then(|e| e.playlist.iter().find(|i| &i.path == p));
+                    (item.map_or_else(|| file_name(p), |i| i.name.clone()), "live")
+                }
                 _ => ("no file".to_owned(), ""),
             };
             let path = file.filter(|_| !state.is_empty()).map(|p| p.display().to_string());
             file_line(ui, accent, &name, path, state);
             if let Some(e) = &self.error {
                 ui.add(egui::Label::new(RichText::new(format!("! {e}")).color(accent.lerp_to_gamma(Color32::WHITE, 0.3))).wrap());
+            }
+            ui.add_space(8.0);
+
+            // wallpapers on this screen
+            let entry = store.screens.get(&m.id).cloned().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(">").color(accent));
+                ui.label(RichText::new("wallpapers").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("+ add").small()).on_hover_text("add photos, videos or gifs to this screen").clicked() {
+                        let exts: Vec<&str> = media::IMAGE_EXTS.iter().chain(media::VIDEO_EXTS).copied().collect();
+                        if let Some(paths) = rfd::FileDialog::new().add_filter("photos, videos, gifs", &exts).pick_files() {
+                            actions.push(Action::Add { id: m.id.clone(), paths });
+                        }
+                        self.window.focus_window();
+                    }
+                });
+            });
+            if entry.playlist.is_empty() {
+                ui.label(RichText::new("  none yet: set one, or add several to rotate").small().weak());
+            }
+            let current = entry.current().filter(|_| live);
+            egui::ScrollArea::vertical().max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, item) in entry.playlist.iter().enumerate() {
+                    playlist_row(ui, accent, i, &item.name, current == Some(i), |a| {
+                        actions.push(match a {
+                            RowAction::Pick => Action::Pick { id: m.id.clone(), index: i },
+                            RowAction::Remove => Action::Remove { id: m.id.clone(), index: i },
+                        })
+                    });
+                }
+            });
+            if entry.playlist.len() > 1 {
+                let (mut mins, mut shuffle) = (entry.rotate_mins, entry.shuffle);
+                row(ui, "change", |ui| {
+                    let label = |m: u32| ROTATIONS.iter().find(|r| r.0 == m).map(|r| r.1.to_owned());
+                    let custom = self.custom_rotation || label(mins).is_none();
+                    egui::ComboBox::from_id_salt("rotate")
+                        .selected_text(if custom { "custom".to_owned() } else { label(mins).unwrap() })
+                        .width(118.0)
+                        .show_ui(ui, |ui| {
+                            for &(m, name) in ROTATIONS {
+                                if ui.selectable_label(!custom && mins == m, name).clicked() {
+                                    mins = m;
+                                    self.custom_rotation = false;
+                                }
+                            }
+                            if ui.selectable_label(custom, "custom").clicked() {
+                                self.custom_rotation = true;
+                                mins = mins.max(1);
+                            }
+                        });
+                    if custom {
+                        ui.add(egui::DragValue::new(&mut mins).range(1..=10080).suffix(" min"));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::selectable(shuffle, "shuffle")).clicked() {
+                            shuffle = !shuffle;
+                        }
+                    });
+                });
+                if let Some(due) = entry.rotate_due().filter(|_| live) {
+                    let left = due.saturating_sub(crate::store::unix_now());
+                    ui.label(RichText::new(format!("  next in {}", duration(left))).small().weak());
+                }
+                if (mins, shuffle) != (entry.rotate_mins, entry.shuffle) {
+                    actions.push(Action::Rotation { id: m.id.clone(), mins, shuffle });
+                }
             }
             ui.add_space(8.0);
 
@@ -467,11 +565,18 @@ impl Panel {
             row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
             row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
             row(ui, "shape", |ui| {
-                if ui.add(egui::Button::selectable(!s.fit, "fill")).clicked() {
-                    s.fit = false;
+                for (shape, name) in [(Shape::Auto, "auto"), (Shape::Fill, "fill"), (Shape::Fit, "fit")] {
+                    if ui.add(egui::Button::selectable(s.shape == shape, name)).clicked() {
+                        s.shape = shape;
+                    }
                 }
-                if ui.add(egui::Button::selectable(s.fit, "fit")).clicked() {
-                    s.fit = true;
+            });
+            row(ui, "tone", |ui| {
+                if ui.add(egui::Button::selectable(s.auto, "auto")).clicked() {
+                    s.auto = true;
+                }
+                if ui.add(egui::Button::selectable(!s.auto, "manual")).clicked() {
+                    s.auto = false;
                 }
             });
             row(ui, "glow", |ui| {
@@ -524,6 +629,53 @@ impl Panel {
         });
         self.content_h = frame.response.rect.height().ceil();
     }
+}
+
+/// Rotation presets: minutes (0 = never) and how the menu says it.
+const ROTATIONS: &[(u32, &str)] = &[
+    (0, "never"),
+    (5, "every 5 min"),
+    (15, "every 15 min"),
+    (30, "every 30 min"),
+    (60, "every hour"),
+    (360, "every 6 hours"),
+    (1440, "every day"),
+];
+
+fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{} min", secs.div_ceil(60)),
+        3600..86400 => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86400, secs % 86400 / 3600),
+    }
+}
+
+enum RowAction {
+    Pick,
+    Remove,
+}
+
+/// `● 2  french exit.jpeg            ×`: click the name to show it, × to take it off the list.
+fn playlist_row(ui: &mut egui::Ui, accent: Color32, i: usize, name: &str, current: bool, mut act: impl FnMut(RowAction)) {
+    ui.horizontal(|ui| {
+        let dot = RichText::new(if current { "●" } else { " " }).color(accent);
+        ui.label(dot);
+        ui.label(RichText::new(format!("{:>2}", i + 1)).monospace().weak());
+        let w = (ui.available_width() - 26.0).max(40.0);
+        ui.allocate_ui_with_layout(vec2(w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_width(w);
+            let text = RichText::new(name).monospace();
+            let text = if current { text.color(Color32::WHITE) } else { text.color(Color32::from_white_alpha(170)) };
+            let r = ui.add(egui::Label::new(text).truncate().sense(Sense::click()));
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !current {
+                act(RowAction::Pick);
+            }
+        });
+        if ui.add(egui::Button::new(RichText::new("×").weak()).frame(false)).on_hover_text("remove from this screen").clicked() {
+            act(RowAction::Remove);
+        }
+    });
 }
 
 fn file_name(p: &Path) -> String {

@@ -1,5 +1,6 @@
 //! Portable playback pacing; decoding lives in `platform`.
 
+use crate::look::{self, Look};
 use crate::platform;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -62,6 +63,41 @@ pub struct Player {
     clock: Clock,
     /// The current frame hasn't been handed out yet.
     fresh: bool,
+    /// Framing and tone. A video starts from its first frame's and is refined by `scan`.
+    pub look: Look,
+    /// A video's look over its whole length, arriving from a background read.
+    scan: Option<Receiver<Look>>,
+}
+
+/// A video's frames are read this small for its look...
+const SCAN_SIDE: u32 = 160;
+/// ...one every this many seconds...
+const SCAN_EVERY: f64 = 0.4;
+/// ...for at most this many (so the first ~80 s).
+const SCAN_FRAMES: usize = 200;
+
+/// Read a video's look across its length on a background thread.
+fn scan(path: &Path) -> Receiver<Look> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let path = path.to_owned();
+    let spawned = std::thread::Builder::new().name("glyphpaper-scan".into()).spawn(move || {
+        let mut looks = vec![];
+        let mut next = 0.0;
+        let _ = platform::scan_video(&path, SCAN_SIDE, &mut |f: Frame| {
+            if f.time >= next {
+                looks.push(look::analyze(&f));
+                next = f.time + SCAN_EVERY;
+            }
+            looks.len() < SCAN_FRAMES
+        });
+        if !looks.is_empty() {
+            let _ = tx.send(look::combine(&looks));
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("glyphpaper: video scan: {e}");
+    }
+    rx
 }
 
 impl Player {
@@ -89,7 +125,25 @@ impl Player {
             }
         };
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        Ok(Self { source, clock, fresh: true })
+        let (look, scan) = match &source {
+            Source::Still { frame } => (look::analyze(frame), None),
+            // Every frame is in memory: read up to 24 spread across the loop.
+            Source::Gif { frames, .. } => {
+                let step = frames.len().div_ceil(24);
+                let looks: Vec<Look> = frames.iter().step_by(step).map(look::analyze).collect();
+                (look::combine(&looks), None)
+            }
+            Source::Video { shown, .. } => (look::analyze(shown), Some(scan(path))),
+        };
+        Ok(Self { source, clock, fresh: true, look, scan })
+    }
+
+    /// The video's whole-length look, once, when its background read finishes.
+    pub fn refined_look(&mut self) -> Option<Look> {
+        let look = self.scan.as_ref()?.try_recv().ok()?;
+        self.scan = None;
+        self.look = look;
+        Some(look)
     }
 
     /// The frame on screen right now, without advancing.
@@ -210,7 +264,7 @@ mod tests {
     fn video_deadline_sees_decoded_frames_without_a_draw() {
         let (tx, rx) = std::sync::mpsc::sync_channel(3);
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false };
+        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false, look: Look::default(), scan: None };
 
         // Nothing decoded yet: re-check soon rather than never.
         let soon = player.next_deadline().unwrap();
@@ -234,7 +288,7 @@ mod tests {
         // Two 100 ms frames; the clock reads 150 ms.
         let clock = Clock { base: Duration::from_millis(150), since: Some(Instant::now()) };
         let source = Source::Gif { frames: vec![frame(0.1), frame(0.1)], total: 0.2, index: 0 };
-        let mut player = Player { source, clock, fresh: false };
+        let mut player = Player { source, clock, fresh: false, look: Look::default(), scan: None };
         // Frame 0 is still on screen but over: draw now.
         assert!(player.next_deadline().unwrap() <= Instant::now());
         // Frame 1 is on screen: next change at 200 ms, ~50 ms from now.
