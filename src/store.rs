@@ -39,11 +39,28 @@ impl Default for Settings {
     }
 }
 
+/// One wallpaper in a screen's list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    /// Our copy.
+    pub path: PathBuf,
+    /// The user's file name, for the list.
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Entry {
-    /// Our copy of the user's file; None = Glyphpaper is off on this screen.
+    /// Our copy of the file on screen now; None = Glyphpaper is off on this screen.
     pub media: Option<PathBuf>,
+    /// Everything set or added on this screen; `media` is one of these.
+    pub playlist: Vec<Item>,
+    /// Move to the next wallpaper every this many minutes; 0 = never.
+    pub rotate_mins: u32,
+    /// Pick the next one at random instead of in order.
+    pub shuffle: bool,
+    /// Unix seconds when `media` went up, so rotation survives restarts.
+    pub shown_at: u64,
     pub settings: Settings,
     /// What macOS showed before we first took over, for Stop.
     pub original_wallpaper: Option<PathBuf>,
@@ -62,6 +79,39 @@ fn stamp() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }
 
+pub fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Entry {
+    /// Where `media` sits in the playlist.
+    pub fn current(&self) -> Option<usize> {
+        let media = self.media.as_ref()?;
+        self.playlist.iter().position(|i| &i.path == media)
+    }
+
+    /// The playlist index to show after the current one (None with fewer than two).
+    pub fn next(&self, random: u64) -> Option<usize> {
+        let n = self.playlist.len();
+        if n < 2 {
+            return None;
+        }
+        let at = self.current();
+        Some(match (self.shuffle, at) {
+            // Any other one: skip over the current index.
+            (true, Some(at)) => (at + 1 + (random % (n as u64 - 1)) as usize) % n,
+            (true, None) => (random % n as u64) as usize,
+            (false, at) => at.map_or(0, |a| (a + 1) % n),
+        })
+    }
+
+    /// Unix seconds when rotation is due, if it's on.
+    pub fn rotate_due(&self) -> Option<u64> {
+        (self.rotate_mins > 0 && self.media.is_some() && self.playlist.len() > 1)
+            .then(|| self.shown_at + self.rotate_mins as u64 * 60)
+    }
+}
+
 impl Store {
     pub fn default_dir() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
@@ -69,16 +119,31 @@ impl Store {
     }
 
     pub fn load(dir: PathBuf) -> Self {
-        let screens = fs::read(dir.join("config.json"))
+        let json: serde_json::Value = fs::read(dir.join("config.json"))
             .ok()
-            .and_then(|bytes| match serde_json::from_slice(&bytes) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("glyphpaper: ignoring unreadable config: {e}");
-                    None
-                }
-            })
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let mut screens: BTreeMap<String, Entry> = match BTreeMap::deserialize(&json) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("glyphpaper: ignoring unreadable config: {e}");
+                BTreeMap::new()
+            }
+        };
+        // Configs from before auto tone: their contrast/bright made up for the flat tone,
+        // and would overshoot on top of it.
+        for (id, e) in &mut screens {
+            if json[id]["settings"].get("auto").is_none() {
+                (e.settings.contrast, e.settings.brightness) = (1.0, 0.0);
+            }
+        }
+        // Configs from before playlists: the one wallpaper becomes a list of one.
+        for e in screens.values_mut() {
+            if let Some(media) = e.media.clone().filter(|_| e.playlist.is_empty()) {
+                let name = media.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                e.playlist.push(Item { path: media, name });
+            }
+        }
         Self { dir, screens }
     }
 
@@ -115,7 +180,10 @@ impl Store {
     /// Copy a user's file into our folder so the wallpaper survives them moving it.
     pub fn import_media(&self, id: &str, src: &Path) -> Result<PathBuf, String> {
         let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-        let dest = self.dir.join("media").join(format!("{id}-{}.{ext}", stamp()));
+        // Several files can arrive in the same millisecond.
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dest = self.dir.join("media").join(format!("{id}-{}-{n}.{ext}", stamp()));
         fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::copy(src, &dest).map_err(|e| format!("couldn't copy file: {e}"))?;
         Ok(dest)
@@ -186,6 +254,8 @@ mod tests {
         let mut store = Store::load(dir.clone());
         let e = store.entry("abc");
         e.media = Some(dir.join("media/abc.png"));
+        e.playlist = vec![Item { path: dir.join("media/abc.png"), name: "abc.png".into() }];
+        (e.rotate_mins, e.shuffle, e.shown_at) = (30, true, 42);
         e.settings.shape = Shape::Fit;
         e.original_wallpaper = Some("/System/Library/Desktop Pictures/x.heic".into());
         store.save();
@@ -208,6 +278,47 @@ mod tests {
         // Old configs missing new fields still load.
         fs::write(dir.join("config.json"), r#"{"abc":{"media":null}}"#).unwrap();
         assert_eq!(Store::load(dir.clone()).settings("abc"), Settings::default());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playlist_order_shuffle_and_rotation_timing() {
+        let item = |n: &str| Item { path: PathBuf::from(format!("/x/{n}")), name: n.into() };
+        let mut e = Entry { playlist: vec![item("a"), item("b"), item("c")], ..Entry::default() };
+        e.media = Some("/x/b".into());
+        assert_eq!(e.current(), Some(1));
+        assert_eq!(e.next(0), Some(2));
+        e.media = Some("/x/c".into());
+        assert_eq!(e.next(7), Some(0), "wraps around");
+        // Shuffle never picks the one already showing.
+        e.shuffle = true;
+        assert!((0..50).all(|r| e.next(r).is_some_and(|i| i != 2 && i < 3)));
+        // Rotation: off at 0 min, due `mins` after it went up, never with one item.
+        e.shown_at = 1000;
+        assert_eq!(e.rotate_due(), None);
+        e.rotate_mins = 15;
+        assert_eq!(e.rotate_due(), Some(1000 + 15 * 60));
+        e.playlist.truncate(1);
+        assert_eq!((e.rotate_due(), e.next(0)), (None, None));
+    }
+
+    #[test]
+    fn old_configs_get_a_one_item_playlist() {
+        let dir = std::env::temp_dir().join(format!("glyphpaper-migrate-{}", stamp()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = r#"{"abc":{"media":"/m/abc-1.jpeg","settings":{"fit":true,"contrast":1.4,"brightness":0.1}}}"#;
+        fs::write(dir.join("config.json"), old).unwrap();
+        let store = Store::load(dir.clone());
+        let e = &store.screens["abc"];
+        assert_eq!(e.playlist, vec![Item { path: "/m/abc-1.jpeg".into(), name: "abc-1.jpeg".into() }]);
+        assert_eq!(e.current(), Some(0));
+        // Auto tone is on, and old slider tweaks don't stack on top of it.
+        assert!(e.settings.auto && e.settings.contrast == 1.0 && e.settings.brightness == 0.0);
+        // Once saved with `auto`, tweaks stick.
+        let mut store = store;
+        store.entry("abc").settings.contrast = 1.5;
+        store.save();
+        assert_eq!(Store::load(dir.clone()).settings("abc").contrast, 1.5);
         let _ = fs::remove_dir_all(dir);
     }
 

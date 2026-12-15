@@ -103,6 +103,7 @@ fn shrink(frame: &Frame) -> (usize, usize, Vec<[f32; 3]>) {
     (w, h, px)
 }
 
+#[allow(clippy::needless_range_loop)] // 2D grids read clearest with x/y indices
 /// `still`: a photo, whose subject we can frame tightly. Video and GIF subjects move, so
 /// for those the whole content box is the focus.
 pub fn analyze(frame: &Frame, still: bool) -> Look {
@@ -248,11 +249,11 @@ pub fn view(look: &Look, src: [u32; 2], dst: [u32; 2], shape: Shape) -> View {
         for a in 0..2 {
             let (lo, hi) = (within[a], within[a + 2]);
             let mut c = if size[a] <= hi - lo {
-                want[a].clamp(lo + size[a] / 2.0, hi - size[a] / 2.0)
+                clamp(want[a], lo + size[a] / 2.0, hi - size[a] / 2.0)
             } else {
                 (lo + hi) / 2.0
             };
-            c = c.clamp(keep[a + 2] - size[a] / 2.0, keep[a] + size[a] / 2.0);
+            c = clamp(c, keep[a + 2] - size[a] / 2.0, keep[a] + size[a] / 2.0);
             o[a] = c - size[a] / 2.0;
         }
         [o[0], o[1], o[0] + size[0], o[1] + size[1]]
@@ -289,6 +290,11 @@ pub fn view(look: &Look, src: [u32; 2], dst: [u32; 2], shape: Shape) -> View {
         offset: [rect[0] / sw, rect[1] / sh],
         feather: [bar(-rect[0]), bar(-rect[1]), bar(rect[2] - sw), bar(rect[3] - sh)],
     }
+}
+
+/// `f32::clamp` panics when rounding leaves `lo` a hair above `hi`; meet in the middle instead.
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if lo <= hi { v.clamp(lo, hi) } else { (lo + hi) / 2.0 }
 }
 
 /// A zero-size box at the center of `b`: "keep the center in view".
@@ -348,6 +354,31 @@ mod tests {
         assert!(fill.feather == [0.0; 4] && fill.offset.iter().all(|&o| o >= 0.0), "{fill:?}");
         let fit = view(&look, [400, 800], dst, Shape::Fit);
         assert!(near(fit.scale[1], 1.0) && fit.offset[0] < 0.0, "{fit:?}");
+    }
+
+    #[test]
+    fn any_picture_and_screen_frame_without_panicking() {
+        let sizes = [1u32, 2, 3, 7, 64, 413, 736, 1200, 4000];
+        let boxes = [[0.0, 0.0, 1.0, 1.0], [0.3, 0.3, 0.3, 0.3], [0.0, 0.5, 1.0, 1.0], [0.1, 0.0, 0.11, 1.0], [0.9, 0.9, 1.0, 1.0]];
+        for (&w, &h) in sizes.iter().flat_map(|w| sizes.iter().map(move |h| (w, h))) {
+            for &content in &boxes {
+                for &focus in &boxes {
+                    let look = Look { content, focus, ..Look::default() };
+                    for dst in [[2560, 1440], [1, 1], [1440, 2560], [7, 3]] {
+                        for shape in [Shape::Auto, Shape::Fill, Shape::Fit] {
+                            let v = view(&look, [w, h], dst, shape);
+                            assert!(v.scale.iter().chain(&v.offset).all(|x| x.is_finite()), "{w}x{h} {dst:?} {shape:?} {v:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // And the analysis itself, on degenerate frames.
+        for (w, h) in [(1, 1), (1, 500), (500, 1), (3, 3)] {
+            let f = picture(w, h, [0, 0, w / 2, h / 2]);
+            let look = analyze(&f, true);
+            assert!(look.black.is_finite() && look.white > look.black && look.gamma.is_finite(), "{w}x{h} {look:?}");
+        }
     }
 
     #[test]
