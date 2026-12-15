@@ -22,6 +22,7 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     cells: wgpu::ComputePipeline,
+    glow: wgpu::ComputePipeline,
     ascii_surface: wgpu::RenderPipeline,
     ascii_offscreen: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -39,14 +40,17 @@ impl Gpu {
             source: wgpu::ShaderSource::Wgsl(include_str!("ascii.wgsl").into()),
         });
         // `layout: None` lets wgpu derive bind group layouts from the shader.
-        let cells = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cells"),
-            layout: None,
-            module: &module,
-            entry_point: Some("cells"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let compute = |name| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: None,
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let (cells, glow) = (compute("cells"), compute("glow"));
         let ascii = |format: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ascii"),
@@ -77,7 +81,7 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { instance, adapter, device, queue, cells, ascii_surface, ascii_offscreen, sampler }
+        Self { instance, adapter, device, queue, cells, glow, ascii_surface, ascii_offscreen, sampler }
     }
 
     /// Configure a window surface. `transparent` keeps alpha for the glass panel.
@@ -234,7 +238,8 @@ struct Uniforms {
     transitioning: u32,
     /// Clockwise quarter turns of the source (rotated video).
     turns: u32,
-    _pad: u32,
+    /// 1 = CRT glow, scanlines and vignette.
+    crt: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +258,10 @@ pub struct Ascii {
     grid: [u32; 2],
     atlas: Option<wgpu::Texture>,
     cells: wgpu::Texture,
+    /// How bright each cell looks on screen, for the CRT bloom.
+    glow: wgpu::Texture,
+    /// Each cell's glyph and color as drawn, for the CRT halo.
+    shown: wgpu::Texture,
     old: wgpu::Texture,
     source: Option<wgpu::Texture>,
     /// `Frame::turns` of `source`.
@@ -282,6 +291,8 @@ impl Ascii {
             grid: [1, 1],
             atlas: None,
             cells: gpu.texture("cells", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
+            glow: gpu.texture("glow", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
+            shown: gpu.texture("shown", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             old: gpu.texture("old", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             source: None,
             turns: 0,
@@ -318,6 +329,8 @@ impl Ascii {
         if grid != self.grid {
             self.grid = grid;
             self.cells = gpu.texture("cells", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
+            self.glow = gpu.texture("glow", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
+            self.shown = gpu.texture("shown", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
         }
         self.settings = settings.clone();
         self.size = size;
@@ -415,7 +428,7 @@ impl Ascii {
             prompt_len: self.prompt_len,
             transitioning: t.is_some() as u32,
             turns,
-            _pad: 0,
+            crt: self.settings.crt as u32,
         }
     }
 
@@ -448,6 +461,26 @@ impl Ascii {
         let pipeline = gpu.ascii(format);
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let (cells, old, atlas) = (view(&self.cells), view(&self.old), view(self.atlas.as_ref().unwrap()));
+        let (glow, shown) = (view(&self.glow), view(&self.shown));
+        if self.settings.crt {
+            let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glow"),
+                layout: &gpu.glow.get_bind_group_layout(0),
+                entries: &[
+                    entry(0, self.uniforms.as_entire_binding()),
+                    entry(4, wgpu::BindingResource::TextureView(&cells)),
+                    entry(5, wgpu::BindingResource::TextureView(&old)),
+                    entry(6, wgpu::BindingResource::TextureView(&atlas)),
+                    entry(7, self.glyphs.as_entire_binding()),
+                    entry(8, wgpu::BindingResource::TextureView(&glow)),
+                    entry(10, wgpu::BindingResource::TextureView(&shown)),
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&gpu.glow);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(self.grid[0].div_ceil(8), self.grid[1].div_ceil(8), 1);
+        }
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ascii"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -457,6 +490,9 @@ impl Ascii {
                 entry(5, wgpu::BindingResource::TextureView(&old)),
                 entry(6, wgpu::BindingResource::TextureView(&atlas)),
                 entry(7, self.glyphs.as_entire_binding()),
+                entry(2, wgpu::BindingResource::Sampler(&gpu.sampler)),
+                entry(9, wgpu::BindingResource::TextureView(&glow)),
+                entry(11, wgpu::BindingResource::TextureView(&shown)),
             ],
         });
         {
@@ -555,5 +591,28 @@ mod tests {
         };
         assert!(red_rows(10..90) > 500, "top half shows the red side");
         assert_eq!(red_rows(110..200), 0, "bottom half shows the black side");
+    }
+
+    #[test]
+    fn crt_glow_fills_gaps_around_glyphs_and_leaves_black_black() {
+        let gpu = Gpu::new();
+        let size = [320, 200];
+        // Left half black, right half white.
+        let (w, h) = (64u32, 64u32);
+        let data: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        let render = |crt: bool| {
+            let mut ascii = Ascii::new(&gpu, &Settings { crt, ..Settings::default() }, size, 1.0).unwrap();
+            ascii.upload(&gpu, &Frame { width: w, height: h, bgra: false, turns: 0, data: data.clone(), time: 0.0 });
+            ascii.export(&gpu)
+        };
+        // Pixels darker than `v` in a column band, away from the black margin around the grid.
+        let dark = |out: &[u8], xs: std::ops::Range<u32>, v: u8| {
+            (20..180).flat_map(|y| xs.clone().map(move |x| (x, y))).filter(|&(x, y)| out[((y * 320 + x) * 4) as usize] < v).count()
+        };
+        let (off, on) = (render(false), render(true));
+        let (gaps_off, gaps_on) = (dark(&off, 200..300, 30), dark(&on, 200..300, 30));
+        assert!(gaps_off > 2000, "without glow, white glyphs have black gaps: {gaps_off}");
+        assert!(gaps_on * 4 < gaps_off, "glow fills most of them: {gaps_on} vs {gaps_off}");
+        assert_eq!(dark(&on, 20..120, 1), 100 * 160, "black stays black away from the glyphs");
     }
 }

@@ -1,4 +1,4 @@
-// Glyphpaper: cell-average compute pass + ASCII/transition fragment pass.
+// Glyphpaper: cell-average compute pass + glow compute pass + ASCII/transition fragment pass.
 
 struct Uniforms {
     surface: vec2<f32>,    // target size, px
@@ -15,7 +15,7 @@ struct Uniforms {
     prompt_len: u32,
     transitioning: u32,
     turns: u32,            // clockwise quarter turns that show the source upright
-    _pad: u32,
+    crt: u32,              // 1 = glow, scanlines and vignette
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -95,16 +95,13 @@ fn rand(a: u32, b: u32) -> f32 {
     return f32(hash(a ^ hash(b + u.seed)) >> 8u) / 16777216.0;
 }
 
-@fragment
-fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let black = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    let origin = floor((u.surface - u.grid * u.cell) * 0.5);
-    let p = pos.xy - origin;
-    if (any(p < vec2<f32>(0.0)) || any(p >= u.grid * u.cell)) {
-        return black;
-    }
-    let cell = vec2<u32>(p / u.cell);
-    let inner = vec2<u32>(p) - cell * vec2<u32>(u.cell);
+// What a cell shows right now: its glyph (or SOLID/BLANK) and color, transitions included.
+struct Shown {
+    glyph: u32,
+    color: vec3<f32>,
+};
+
+fn shown(cell: vec2<u32>) -> Shown {
     let new_color = textureLoad(cells_in, cell, 0).rgb;
     var glyph = ramp_glyph(new_color);
     var color = new_color;
@@ -159,15 +156,140 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
     }
+    return Shown(glyph, color);
+}
 
-    if (glyph == BLANK) {
+// Glyph density already carries brightness, so glyphs are drawn in the cell's hue at full strength.
+fn vivid(c: vec3<f32>) -> vec3<f32> {
+    return min(c / max(max(c.r, max(c.g, c.b)), 0.25), vec3<f32>(1.0));
+}
+
+// ---------- glow pass: what each cell shows, for the CRT glow ----------
+
+// rgb = how bright the cell looks on average (for the wide bloom).
+@group(0) @binding(8) var glow_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(9) var glow_in: texture_2d<f32>;
+// rgb = glyph color, a = glyph code (atlas index, or SOLID_CODE / BLANK_CODE), for the halo.
+@group(0) @binding(10) var shown_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(11) var shown_in: texture_2d<f32>;
+
+const SOLID_CODE: u32 = 255u;
+const BLANK_CODE: u32 = 254u;
+
+@compute @workgroup_size(8, 8)
+fn glow(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (f32(id.x) >= u.grid.x || f32(id.y) >= u.grid.y) {
+        return;
+    }
+    let s = shown(id.xy);
+    var c = vec3<f32>(0.0);
+    if (s.glyph == SOLID) {
+        c = vivid(s.color);
+    } else if (s.glyph != BLANK) {
+        // The glyph's ink coverage, from every other atlas pixel.
+        let size = vec2<u32>(u.cell);
+        var ink = 0.0;
+        var n = 0.0;
+        for (var y = 0u; y < size.y; y += 2u) {
+            for (var x = 0u; x < size.x; x += 2u) {
+                ink += textureLoad(atlas, vec2<u32>(s.glyph * size.x + x, y), 0).r;
+                n += 1.0;
+            }
+        }
+        c = vivid(s.color) * ink / max(n, 1.0);
+    }
+    textureStore(glow_out, vec2<i32>(id.xy), vec4<f32>(c, 1.0));
+    var code = s.glyph;
+    if (s.glyph == SOLID) {
+        code = SOLID_CODE;
+    } else if (s.glyph == BLANK) {
+        code = BLANK_CODE;
+    }
+    textureStore(shown_out, vec2<i32>(id.xy), vec4<f32>(vivid(s.color), f32(code) / 255.0));
+}
+
+// The drawn glyph image at a pixel (relative to the grid), from the glow pass's cell states.
+fn ink_at(p: vec2<f32>) -> vec3<f32> {
+    if (any(p < vec2<f32>(0.0)) || any(p >= u.grid * u.cell)) {
+        return vec3<f32>(0.0);
+    }
+    let cell = vec2<u32>(p / u.cell);
+    let t = textureLoad(shown_in, cell, 0);
+    let code = u32(round(t.a * 255.0));
+    if (code == BLANK_CODE) {
+        return vec3<f32>(0.0);
+    }
+    if (code == SOLID_CODE) {
+        return t.rgb;
+    }
+    let inner = vec2<u32>(p) - cell * vec2<u32>(u.cell);
+    return t.rgb * textureLoad(atlas, vec2<u32>(code * u32(u.cell.x) + inner.x, inner.y), 0).r;
+}
+
+// Light bleeding off the strokes themselves: eight taps around the pixel, alternating
+// near (weighted double) and far.
+fn halo(p: vec2<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < 8u; k++) {
+        let a = (f32(k) + 0.5) * 0.7853982; // eighths of a turn, offset half a step
+        let near = (k & 1u) == 0u;
+        let r = select(0.5, 0.25, near) * u.cell.x;
+        sum += ink_at(p + vec2<f32>(cos(a), sin(a)) * r) * select(1.0, 2.0, near);
+    }
+    return sum / 12.0;
+}
+
+// Glow strength: a halo around each stroke, and a wide soft bloom.
+const HALO: f32 = 1.3;
+const BLOOM: f32 = 0.35;
+// How dark every third pixel row gets, and the corners.
+const SCANLINE: f32 = 0.2;
+const VIGNETTE: f32 = 0.35;
+
+// Four bilinear taps of the cell-brightness grid, `r` cells out on the diagonals.
+fn blur(uv: vec2<f32>, r: f32) -> vec3<f32> {
+    let d = r / u.grid;
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let sx = select(-1.0, 1.0, (k & 1u) == 1u);
+        let sy = select(-1.0, 1.0, (k & 2u) == 2u);
+        sum += textureSampleLevel(glow_in, src_sampler, uv + vec2<f32>(sx, sy) * d, 0.0).rgb;
+    }
+    return sum / 4.0;
+}
+
+fn crt(base: vec3<f32>, p: vec2<f32>, pos: vec2<f32>) -> vec3<f32> {
+    let uv = p / (u.grid * u.cell);
+    let g = halo(p) * HALO + blur(uv, 1.5) * BLOOM;
+    // Screen blend: light adds without blowing glyph cores past white.
+    var c = 1.0 - (1.0 - base) * (1.0 - min(g, vec3<f32>(1.0)));
+    c *= 1.0 - SCANLINE * step(0.66, fract(pos.y / 3.0));
+    let q = (pos / u.surface - 0.5) * 2.0;
+    c *= 1.0 - VIGNETTE * smoothstep(0.6, 1.6, dot(q, q));
+    return c;
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let black = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let origin = floor((u.surface - u.grid * u.cell) * 0.5);
+    let p = pos.xy - origin;
+    if (any(p < vec2<f32>(0.0)) || any(p >= u.grid * u.cell)) {
         return black;
     }
-    var ink = 1.0;
-    if (glyph != SOLID) {
-        ink = textureLoad(atlas, vec2<u32>(glyph * u32(u.cell.x) + inner.x, inner.y), 0).r;
+    let cell = vec2<u32>(p / u.cell);
+    let inner = vec2<u32>(p) - cell * vec2<u32>(u.cell);
+    let s = shown(cell);
+    var c = vec3<f32>(0.0);
+    if (s.glyph != BLANK) {
+        var ink = 1.0;
+        if (s.glyph != SOLID) {
+            ink = textureLoad(atlas, vec2<u32>(s.glyph * u32(u.cell.x) + inner.x, inner.y), 0).r;
+        }
+        c = vivid(s.color) * ink;
     }
-    // Glyph density already carries brightness, so draw the glyph in the cell's hue at full strength.
-    let vivid = color / max(max(color.r, max(color.g, color.b)), 0.25);
-    return vec4<f32>(min(vivid, vec3<f32>(1.0)) * ink, 1.0);
+    if (u.crt == 1u) {
+        c = crt(c, p, pos.xy);
+    }
+    return vec4<f32>(c, 1.0);
 }

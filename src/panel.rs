@@ -474,6 +474,14 @@ impl Panel {
                     s.fit = true;
                 }
             });
+            row(ui, "glow", |ui| {
+                if ui.add(egui::Button::selectable(!s.crt, "off")).clicked() {
+                    s.crt = false;
+                }
+                if ui.add(egui::Button::selectable(s.crt, "crt")).clicked() {
+                    s.crt = true;
+                }
+            });
             s.font_size = s.font_size.round();
             if s != before {
                 actions.push(Action::Settings { id: m.id.clone(), settings: s });

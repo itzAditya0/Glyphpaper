@@ -105,6 +105,7 @@ Everything lives in the menu-bar panel, which follows your macOS accent color.
 | **bright** | Shifts each cell's brightness | −0.5 – +0.5 |
 | **speed** | Length of the set transition | 0.5 – 6 s |
 | **shape** | **fill** crops to cover the screen. **fit** letterboxes, with bars that stay black. | fill / fit |
+| **glow** | **crt** makes glyphs glow like a phosphor screen, with faint scanlines and darker corners | off / crt |
 | **launch at login** | Restores your wallpapers at login (when running `Glyphpaper.app`) | on / off |
 
 Once a wallpaper is live, changing its settings updates it straight away, without a transition. **[ stop ]** brings your original wallpaper back. Esc, ×, or a click anywhere else closes the panel. **quit** exits the app: your desktop keeps the still frame, and the animation comes back the next time Glyphpaper starts.
