@@ -4,7 +4,7 @@ use crate::gpu::{Ascii, Gpu, OFFSCREEN_FORMAT, SURFACE_FORMAT};
 use crate::media::{self, Player};
 use crate::platform;
 use crate::store::{Settings, Store};
-use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, RichText, Sense, Stroke, TextStyle, vec2};
+use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, RichText, Sense, Stroke, TextStyle, TextWrapMode, vec2};
 use egui_wgpu::wgpu;
 use egui_winit::winit::dpi::{LogicalSize, PhysicalPosition};
 use egui_winit::winit::event::WindowEvent;
@@ -20,6 +20,8 @@ const WIDTH: f32 = 380.0;
 const MARGIN: f32 = 18.0;
 /// The preview is ~340 pt wide; decoding more than this would be wasted.
 const PREVIEW_SIDE: u32 = 640;
+/// Tallest the preview card gets; a portrait display would otherwise push the buttons off screen.
+const PREVIEW_MAX_H: f32 = 240.0;
 
 pub struct MonitorInfo {
     pub id: String,
@@ -400,9 +402,12 @@ impl Panel {
             let pending = self.pending.get(&m.id).cloned();
 
             // preview card: click to choose, drop to replace
-            let w = ui.available_width();
-            let h = w * m.size[1] as f32 / m.size[0] as f32;
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let full_w = ui.available_width();
+            let h = (full_w * m.size[1] as f32 / m.size[0] as f32).min(PREVIEW_MAX_H);
+            let w = h * m.size[0] as f32 / m.size[1] as f32;
+            let (strip, _) = ui.allocate_exact_size(vec2(full_w, h), Sense::hover());
+            let rect = egui::Rect::from_center_size(strip.center(), vec2(w, h));
+            let resp = ui.interact(rect, ui.make_persistent_id("preview"), Sense::click());
             let hovering_file = ui.input(|i| !i.raw.hovered_files.is_empty());
             let stroke = if hovering_file || resp.hovered() { accent } else { Color32::from_white_alpha(35) };
             ui.painter().rect(rect, 10.0, Color32::from_black_alpha(170), Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
@@ -435,13 +440,10 @@ impl Panel {
                 (None, Some(p)) if live => (file_name(p), "live"),
                 _ => ("no file".to_owned(), ""),
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(">").color(accent));
-                ui.label(RichText::new(name).monospace());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(state).small().weak()));
-            });
+            let path = file.filter(|_| !state.is_empty()).map(|p| p.display().to_string());
+            file_line(ui, accent, &name, path, state);
             if let Some(e) = &self.error {
-                ui.label(RichText::new(format!("! {e}")).color(accent.lerp_to_gamma(Color32::WHITE, 0.3)));
+                ui.add(egui::Label::new(RichText::new(format!("! {e}")).color(accent.lerp_to_gamma(Color32::WHITE, 0.3))).wrap());
             }
             ui.add_space(8.0);
 
@@ -518,6 +520,26 @@ impl Panel {
 
 fn file_name(p: &Path) -> String {
     p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// `> name ... state`. A long name is cut with an ellipsis (full path on hover); left as-is it
+/// widened the whole panel past the window edge and pushed [ set ] and the font menu off screen.
+fn file_line(ui: &mut egui::Ui, accent: Color32, name: &str, path: Option<String>, state: &str) {
+    egui::containers::Sides::new().shrink_left().truncate().show(
+        ui,
+        |ui| {
+            ui.label(RichText::new(">").color(accent));
+            let label = ui.label(RichText::new(name).monospace());
+            if let Some(path) = path {
+                label.on_hover_ui(|ui| {
+                    ui.add(egui::Label::new(path).wrap());
+                });
+            }
+        },
+        |ui| {
+            ui.label(RichText::new(state).small().weak());
+        },
+    );
 }
 
 fn section(ui: &mut egui::Ui, title: &str, accent: Color32) {
@@ -615,6 +637,8 @@ fn apply_theme(ctx: &egui::Context, accent: Color32) {
         style.visuals = v.clone();
         style.spacing.item_spacing = vec2(8.0, 7.0);
         style.spacing.button_padding = vec2(10.0, 4.0);
+        // Never let text grow a row past the fixed-width window; cut it instead.
+        style.wrap_mode = Some(TextWrapMode::Truncate);
         style.text_styles = [
             (TextStyle::Heading, FontId::new(16.0, FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(12.5, FontFamily::Proportional)),
@@ -624,4 +648,39 @@ fn apply_theme(ctx: &egui::Context, accent: Color32) {
         ]
         .into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long file name used to widen the panel and push [ set ] past the window's right edge.
+    #[test]
+    fn long_file_name_keeps_controls_on_screen() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Color32::from_rgb(10, 132, 255));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 640.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let (mut set, mut combo) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let _ = ctx.run_ui(raw, |ui| {
+            egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| {
+                let name = "Screenshot 2026-12-14 at 10.23.45 PM (wallpaper final v2).png";
+                file_line(ui, Color32::WHITE, name, Some(name.into()), "not set yet");
+                row(ui, "font", |ui| {
+                    combo = egui::ComboBox::from_id_salt("font")
+                        .selected_text("Menlo")
+                        .width(ui.available_width())
+                        .show_ui(ui, |_| {})
+                        .response
+                        .rect;
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut false, "launch at login");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| set = ui.button("[ set ]").rect);
+                });
+            });
+        });
+        assert!(set.right() <= WIDTH - MARGIN + 0.5, "[ set ] at {set:?}");
+        assert!(combo.right() <= WIDTH - MARGIN + 0.5, "font menu at {combo:?}");
+    }
 }
