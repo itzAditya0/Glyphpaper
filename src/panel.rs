@@ -607,7 +607,7 @@ impl Panel {
                 let hover = "your wallpapers as the screen saver: each display shows its own";
                 let off_button = ui.add_enabled(enabled, egui::Button::selectable(!on, "off"));
                 let on_button = ui.add_enabled(enabled, egui::Button::selectable(on, "on"));
-                if off_button.on_disabled_hover_text("available when running Glyphpaper.app").clicked() && on {
+                if off_button.on_disabled_hover_text("needs Glyphpaper.app on an Apple silicon Mac").clicked() && on {
                     actions.push(Action::Saver(false));
                 }
                 if on_button.on_hover_text(hover).clicked() && !on {

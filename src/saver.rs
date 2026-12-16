@@ -10,7 +10,7 @@
 use crate::gpu::{Ascii, Gpu, SURFACE_FORMAT, Transition};
 use crate::media::{MAX_SIDE, Player};
 use crate::platform;
-use crate::store::{Settings, Store};
+use crate::store::{Entry, Settings, Store};
 use egui_wgpu::wgpu;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::hash::BuildHasher;
@@ -52,20 +52,27 @@ pub struct Saver {
 /// The opening transition is short: the saver should show the picture right away.
 const OPENING_SECS: f32 = 1.0;
 
-/// This display's settings and current file (or any display's, on one without), and the
-/// rest of its list to fall back on: the saver host is sandboxed, and if one file won't
-/// play there another will, rather than a black screen.
+/// This display's settings and current file (or any display's, on one without), then the
+/// rest of its list and the other displays' files to fall back on: the saver host is
+/// sandboxed, and if one file won't play there another will, rather than a black screen.
 fn pick(store: &Store, id: &str) -> (Settings, Option<PathBuf>, Vec<(PathBuf, String)>) {
-    let live = |e: &&crate::store::Entry| e.media.is_some();
+    let live = |e: &&Entry| e.media.is_some();
     let Some(entry) = store.screens.get(id).filter(live).or_else(|| store.screens.values().find(live)) else {
         return (Settings::default(), None, vec![]);
     };
-    let at = entry.current().unwrap_or(0);
-    let n = entry.playlist.len();
-    let mut candidates: Vec<(PathBuf, String)> =
-        (0..n).map(|k| &entry.playlist[(at + k) % n]).map(|i| (i.path.clone(), i.name.clone())).collect();
-    if candidates.is_empty() {
-        candidates.extend(entry.media.clone().map(|m| (m, String::new())));
+    // A display's files, the one on screen first.
+    let files = |e: &Entry| -> Vec<(PathBuf, String)> {
+        let (at, n) = (e.current().unwrap_or(0), e.playlist.len());
+        let list = (0..n).map(|k| &e.playlist[(at + k) % n]).map(|i| (i.path.clone(), i.name.clone()));
+        if n == 0 { e.media.clone().map(|m| (m, String::new())).into_iter().collect() } else { list.collect() }
+    };
+    let mut candidates = files(entry);
+    for other in store.screens.values().filter(|e| !std::ptr::eq(*e, entry)) {
+        for file in files(other) {
+            if !candidates.iter().any(|c| c.0 == file.0) {
+                candidates.push(file);
+            }
+        }
     }
     (entry.settings.clone(), entry.media.clone(), candidates)
 }
@@ -76,9 +83,7 @@ fn open_first(ascii: &Ascii, candidates: Vec<(PathBuf, String)>) -> Result<(Play
     for (path, name) in candidates {
         match Player::open(&path, MAX_SIDE) {
             Ok(mut p) => {
-                let f = p.current();
-                let side = ascii.side_needed([f.width, f.height], f.turns, &p.look);
-                p.fit_video(side);
+                ascii.fit(&mut p);
                 return Ok((p, name));
             }
             Err(e) => {
@@ -153,7 +158,8 @@ impl Saver {
             }
         }
         self.seed = new_seed();
-        self.kind = self.seed & 1;
+        // Nothing plays: the terminal one, which types why (the decode one would stall halfway).
+        self.kind = if self.player.is_some() { self.seed & 1 } else { 1 };
         self.secs = self.settings.transition_secs.max(0.1);
         self.start = None;
     }
@@ -170,8 +176,9 @@ impl Saver {
         let mut changed = false;
         if settings != self.settings {
             let size = [self.config.width, self.config.height];
-            if let Err(e) = self.ascii.configure(gpu(), &settings, size, self.scale) {
-                fail(e);
+            match self.ascii.configure(gpu(), &settings, size, self.scale) {
+                Ok(()) => self.refit(),
+                Err(e) => fail(e),
             }
             self.settings = settings;
             changed = true;
@@ -188,8 +195,16 @@ impl Saver {
         let gpu = gpu();
         self.scale = scale;
         self.config = gpu.configure(&self.surface, size, false);
-        if let Err(e) = self.ascii.resize(gpu, [self.config.width, self.config.height], scale) {
-            eprintln!("glyphpaper saver: resize: {e}");
+        match self.ascii.resize(gpu, [self.config.width, self.config.height], scale) {
+            Ok(()) => self.refit(),
+            Err(e) => fail(format!("resize: {e}")),
+        }
+    }
+
+    /// Decode the video only as big as the (new) cells need.
+    fn refit(&mut self) {
+        if let Some(p) = &mut self.player {
+            self.ascii.fit(p);
         }
     }
 
@@ -378,6 +393,13 @@ mod tests {
         assert_eq!(media, Some(PathBuf::from("/m/b")));
         let names: Vec<&str> = candidates.iter().map(|c| c.1.as_str()).collect();
         assert_eq!(names, ["b", "c", "a"]);
+        // Then another display's files, without repeats, in case none of these play here.
+        let other = store.entry("dell");
+        other.playlist = vec![item("d"), item("a")];
+        other.media = Some("/m/d".into());
+        let names: Vec<String> = pick(&store, "benq").2.into_iter().map(|c| c.1).collect();
+        assert_eq!(names, ["b", "c", "a", "d"]);
+        store.screens.remove("dell");
         // A display with nothing set shows another display's wallpaper.
         assert_eq!(pick(&store, "laptop").1, Some(PathBuf::from("/m/b")));
         // Nothing set anywhere: nothing to show.

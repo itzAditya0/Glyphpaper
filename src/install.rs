@@ -46,22 +46,19 @@ fn installed() -> PathBuf {
     home().join("Library/Screen Savers").join(NAME)
 }
 
-/// Same build: same executable size and same last 64 KB, where the code signature (with
-/// a hash of every code page) lives. Cheap enough to check each time the panel opens.
+/// Same build: byte-identical executables (whose code signature also seals the bundle's
+/// other files). Two reads of ~20 MB, mostly from the file cache, each time the panel opens.
 fn same_build(a: &Path, b: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let tail = |p: &Path| -> Option<(u64, Vec<u8>)> {
-        let mut f = fs::File::open(p.join("Contents/MacOS/Glyphpaper")).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(65536))).ok()?;
-        let mut buf = vec![];
-        f.read_to_end(&mut buf).ok()?;
-        Some((len, buf))
-    };
-    tail(a).is_some_and(|t| Some(t) == tail(b))
+    let exe = |p: &Path| fs::read(p.join("Contents/MacOS/Glyphpaper")).ok();
+    exe(a).is_some_and(|x| Some(x) == exe(b))
 }
 
 pub fn state() -> SaverState {
+    // shortcut: Glyphpaper.saver is built for Apple silicon only, so Intel Macs (which can't
+    // load it) don't offer it; build it universal (lipo, like the app) to lift this.
+    if !cfg!(target_arch = "aarch64") {
+        return SaverState::Unavailable;
+    }
     let Some(ours) = bundled() else { return SaverState::Unavailable };
     let store = fs::read(home().join(STORE)).ok().and_then(|b| Value::from_reader(std::io::Cursor::new(b)).ok());
     if !store.as_ref().and_then(chosen).is_some_and(|c| is_ours(&c)) {
@@ -256,9 +253,10 @@ mod tests {
         copy_dir(&a, &b).unwrap();
         assert_eq!(fs::read(b.join("Contents/Info.plist")).unwrap(), b"plist");
         assert!(same_build(&a, &b));
-        // A rebuild changes the signature at the end of the executable.
+        // A rebuild of the same size that differs only near the start, outside the signature
+        // at the end, is still a different build.
         let mut exe = vec![7u8; 100_000];
-        exe[99_000] = 8;
+        exe[10] = 8;
         fs::write(a.join("Contents/MacOS/Glyphpaper"), exe).unwrap();
         assert!(!same_build(&a, &b));
         let _ = fs::remove_dir_all(root);

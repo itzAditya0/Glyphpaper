@@ -2,7 +2,7 @@
 
 use crate::atlas::{self, RAMP_LEN};
 use crate::look::{self, Look};
-use crate::media::Frame;
+use crate::media::{Frame, Player};
 use crate::store::Settings;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
@@ -414,6 +414,17 @@ impl Ascii {
         // The screen spans `scale` of the picture, over `grid` cells of 4 samples each.
         let k = (4.0 * self.grid[0] as f32 / (view.scale[0] * w)).max(4.0 * self.grid[1] as f32 / (view.scale[1] * h));
         (k * w.max(h)).ceil() as u32
+    }
+
+    /// Decode `player`'s video only as big as these cells need (after the media, the
+    /// settings or the size changed).
+    // shortcut: a refit reopens the video on this thread and waits for its first frame
+    // (milliseconds normally, up to 10 s if the decoder stalls); move it to a background job if
+    // that ever shows.
+    pub fn fit(&self, player: &mut Player) {
+        let f = player.current();
+        let side = self.side_needed([f.width, f.height], f.turns, &player.look);
+        player.fit_video(side);
     }
 
     /// Frame and tone by this analysis from now on (call when the media changes).

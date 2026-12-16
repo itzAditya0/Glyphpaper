@@ -57,7 +57,8 @@ impl Clock {
 enum Source {
     Still { frame: Frame },
     Gif { frames: Vec<Frame>, total: f64, index: usize },
-    Video { rx: Receiver<Frame>, shown: Frame, next: Option<Frame> },
+    /// `asked`: the longest side the decoder was asked for (it shrinks, never enlarges).
+    Video { rx: Receiver<Frame>, shown: Frame, next: Option<Frame>, asked: u32 },
 }
 
 pub struct Player {
@@ -129,15 +130,19 @@ impl Player {
     /// upload every frame, or enough again after the font got smaller. Restarts the video;
     /// keeps its look (and the scan for it).
     pub fn fit_video(&mut self, side: u32) {
-        let Source::Video { shown, .. } = &self.source else { return };
+        let Source::Video { shown, asked, .. } = &self.source else { return };
         let side = side.clamp(64, VIDEO_SIDE);
-        let now = shown.width.max(shown.height);
-        if (side as f32 / now as f32 - 1.0).abs() < 0.25 {
+        if !worth_refit(shown.width.max(shown.height), *asked, side) {
             return;
         }
+        let paused = self.clock.since.is_none();
         if let Ok(fitted) = Self::open_with(&self.path.clone(), side, false) {
             let (look, scan) = (self.look, self.scan.take());
             *self = Self { look, scan, ..fitted };
+            // Covered desktop: the restarted video stays paused until it's shown again.
+            if paused {
+                self.pause();
+            }
         }
     }
 
@@ -147,13 +152,14 @@ impl Player {
             return Err(format!("unsupported file type: {name}"));
         }
         let source = if VIDEO_EXTS.contains(&ext(path).as_str()) {
-            let rx = platform::spawn_video(path, max_side.min(VIDEO_SIDE));
+            let asked = max_side.min(VIDEO_SIDE);
+            let rx = platform::spawn_video(path, asked);
             let shown = match rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(f) => f,
                 Err(RecvTimeoutError::Timeout) => return Err(format!("{name} took too long to decode")),
                 Err(RecvTimeoutError::Disconnected) => return Err(format!("couldn't read {name}")),
             };
-            Source::Video { rx, shown, next: None }
+            Source::Video { rx, shown, next: None, asked }
         } else {
             let mut frames = platform::decode_image(path, max_side)?;
             if frames.len() == 1 {
@@ -203,7 +209,7 @@ impl Player {
                 let new = gif_index(frames, *total, t);
                 std::mem::replace(index, new) != new
             }
-            Source::Video { rx, shown, next } => {
+            Source::Video { rx, shown, next, .. } => {
                 let mut changed = false;
                 loop {
                     if next.is_none() {
@@ -280,6 +286,14 @@ impl Player {
     }
 }
 
+/// Whether a video decoded at `now` px on its longest side, from a request for `asked`,
+/// should be reopened for `side`: when that's well off, but never to ask a clip that's
+/// already at its own size for more (which would restart it for nothing).
+fn worth_refit(now: u32, asked: u32, side: u32) -> bool {
+    let own_size = now + 1 < asked; // +1: the decoder rounds scaled sizes to even pixels
+    !(own_size && side >= now) && (side as f32 / now.max(1) as f32 - 1.0).abs() >= 0.25
+}
+
 fn gif_index(frames: &[Frame], total: f64, t: f64) -> usize {
     let mut t = t.rem_euclid(total.max(1e-3));
     for (i, f) in frames.iter().enumerate() {
@@ -300,10 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn refits_a_video_only_when_it_changes_something() {
+        // Decoded at the 1280 cap: shrink when far less is needed, not for a near miss.
+        assert!(worth_refit(1280, 1280, 400));
+        assert!(!worth_refit(1280, 1280, 1100));
+        // A 320 px clip asked for 1280 is at its own size: asking for more restarts it for nothing.
+        assert!(!worth_refit(320, 1280, 640));
+        assert!(worth_refit(320, 1280, 128));
+        // Scaled down to 640 for a 641 request is not "its own size".
+        assert!(worth_refit(640, 641, 900));
+    }
+
+    #[test]
     fn video_deadline_sees_decoded_frames_without_a_draw() {
         let (tx, rx) = std::sync::mpsc::sync_channel(3);
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() };
+        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None, asked: 1280 }, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() };
 
         // Nothing decoded yet: re-check soon rather than never.
         let soon = player.next_deadline().unwrap();

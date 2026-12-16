@@ -95,7 +95,7 @@ The screen is cut into character cells. Each cell's average brightness picks a g
 - **Tuned per picture.** Auto tone reads each picture's levels, so dark film stills, neon album art and busy illustrations all use the full glyph ramp.
 - **Several wallpapers, changing on their own.** Keep a list per display and change every 5 minutes to every day, or any number of minutes, in order or shuffled.
 - **Costs almost nothing.** Video is decoded only as large as the glyph grid needs (the hardware decoder does the shrinking), the CRT glow is lit at half resolution, playback pauses while the desktop is covered, and a still photo uses no GPU once its transition ends.
-- **Screen saver too.** One switch makes your wallpapers the macOS screen saver, each display showing its own, and turning it off puts your old screen saver back.
+- **Screen saver too.** One switch makes your wallpapers the macOS screen saver, each display showing its own, and turning it off puts your old screen saver back. Apple silicon Macs only, for now.
 - **Lock screen matches.** It also sets a still ASCII frame as your real wallpaper, for the lock screen and Mission Control.
 - **Undo anytime.** **[ stop ]** puts your original wallpaper back, even if you've moved that file since.
 - **Launch at login** restores everything when you sign in.
@@ -122,7 +122,7 @@ Every file you set joins that display's **wallpapers** list. **+ add** (or dropp
 | **speed** | Length of the set transition | 0.5 – 6 s |
 | **shape** | **auto** keeps the subject whole: the whole picture if it fits, else crops empty background, else bars in the picture's background color. **fill** covers the screen, cropping around the subject. **fit** shows the whole picture. | auto / fill / fit |
 | **tone** | **auto** sets black and white points, midtones and local contrast from the picture, with a faint tint behind dense glyphs. **manual** leaves the picture as it is. | auto / manual |
-| **saver** | **on** makes Glyphpaper the macOS screen saver (installed for you); **off** puts back the one you had | off / on |
+| **saver** | **on** makes Glyphpaper the macOS screen saver (installed for you; Apple silicon only, for now); **off** puts back the one you had | off / on |
 | **glow** | **crt** makes glyphs glow like a phosphor screen, with faint scanlines and darker corners | off / crt |
 | **launch at login** | Restores your wallpapers at login (when running `Glyphpaper.app`) | on / off |
 
@@ -171,7 +171,7 @@ The transitions run in the same fragment shader. Settings, copies of your files,
 | `src/install.rs` | installs the saver and switches macOS's screen saver to it and back |
 | `src/platform/` | all macOS-specific code |
 
-`unsafe` is denied crate-wide and allowed only in `src/platform/macos*.rs`, which wrap AppKit, ImageIO, AVFoundation and ServiceManagement through [objc2](https://github.com/madsmtm/objc2). A Linux or Windows port would add a sibling module there.
+`unsafe` is denied crate-wide and allowed only in `src/platform/macos*.rs`, which wrap AppKit, ImageIO, AVFoundation and ServiceManagement through [objc2](https://github.com/madsmtm/objc2), and in `src/saver.rs`, the screen saver's C API. A Linux or Windows port would add a sibling module in `src/platform/`.
 </details>
 
 <details>
@@ -201,9 +201,10 @@ cargo run                    # run without bundling (launch at login is unavaila
 <br>
 
 1. Press **[ stop ]** on each display to get your wallpapers back.
-2. Turn off **launch at login**, then **quit**.
-3. Installed with Homebrew: `brew uninstall --cask glyphpaper`. Add `--zap` to also remove everything Glyphpaper stored (settings, its copies of your media, the exported stills and the backup of your original wallpaper) and its preferences.
-4. Built from source: delete `Glyphpaper.app`, `~/Library/Application Support/Glyphpaper` and `~/Library/Preferences/dev.glyphpaper.app.plist`.
+2. If you made Glyphpaper the screen saver, set **saver** to **off** to get your old one back.
+3. Turn off **launch at login**, then **quit**.
+4. Installed with Homebrew: `brew uninstall --cask glyphpaper`. Add `--zap` to also remove everything Glyphpaper stored (settings, its copies of your media, the exported stills, the backup of your original wallpaper and the installed screen saver) and its preferences.
+5. Built from source: delete `Glyphpaper.app`, `~/Library/Application Support/Glyphpaper`, `~/Library/Preferences/dev.glyphpaper.app.plist` and `~/Library/Screen Savers/Glyphpaper.saver`.
 </details>
 
 ## Credits
