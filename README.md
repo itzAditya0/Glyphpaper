@@ -34,7 +34,9 @@
 brew install --cask itzAditya0/tap/glyphpaper
 ```
 
-Then type `glyphpaper` in Terminal to start it, or open it from Applications. Update with `brew upgrade --cask glyphpaper`. Homebrew quits Glyphpaper before it upgrades; if macOS asks whether your terminal may control Glyphpaper, allowing it lets the upgrade close the old copy (otherwise the old copy keeps running until you quit it).
+Then type `glyphpaper` in Terminal to start it, or open it from Applications. Update with `brew upgrade --cask glyphpaper`. Homebrew closes Glyphpaper before upgrading; start it again with `glyphpaper` if it doesn't come back.
+
+Glyphpaper isn't notarized by Apple, so the cask clears macOS's quarantine flag; if you download the zip by hand, allow it in System Settings → Privacy & Security. If you built Glyphpaper yourself before, quit it and delete the old `/Applications/Glyphpaper.app` first (your settings stay), or add `--force` to `brew install --cask`.
 
 Or build it yourself:
 
@@ -196,8 +198,8 @@ cargo run                    # run without bundling (launch at login is unavaila
 
 1. Press **[ stop ]** on each display to get your wallpapers back.
 2. Turn off **launch at login**, then **quit**.
-3. Installed with Homebrew: `brew uninstall --cask glyphpaper`. Add `--zap` to also remove your settings.
-4. Built from source: delete `Glyphpaper.app` and `~/Library/Application Support/Glyphpaper`.
+3. Installed with Homebrew: `brew uninstall --cask glyphpaper`. Add `--zap` to also remove everything Glyphpaper stored (settings, its copies of your media, the exported stills and the backup of your original wallpaper) and its preferences.
+4. Built from source: delete `Glyphpaper.app`, `~/Library/Application Support/Glyphpaper` and `~/Library/Preferences/dev.glyphpaper.app.plist`.
 </details>
 
 ## Credits
