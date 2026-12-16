@@ -9,6 +9,7 @@ case "$1" in
 esac
 APP=build/Glyphpaper.app
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+mkdir -p build
 if [ "$1" = release ]; then
   cargo build --release --target aarch64-apple-darwin
   # The x86_64 link autolinks @rpath/libswiftCoreMedia.dylib with no LC_RPATH; point it at the system Swift libs.
