@@ -1,0 +1,32 @@
+# Glyphpaper
+
+> Glyphpaper is a free, open-source macOS app that turns any photo, animated GIF or video into a live ASCII-art wallpaper. It is written in Rust, renders on the GPU with wgpu on Metal, lives in the menu bar, and can also be the macOS screen saver. Install with `brew install --cask itzAditya0/tap/glyphpaper`.
+
+Key facts:
+
+- Platform: macOS 14 (Sonoma) or later, Apple silicon and Intel (universal app). The screen saver runs on Apple silicon only, for now.
+- Install: `brew install --cask itzAditya0/tap/glyphpaper`, then type `glyphpaper` in Terminal or open it from Applications. Update with `brew upgrade --cask glyphpaper`.
+- Price and license: free, GPL-3.0. No account, no network access, no tracking.
+- Inputs: photos (jpg, png, heic, webp, tiff, bmp), animated GIFs, videos (mp4, mov, m4v; muted and looping).
+- Where it is: a menu-bar icon shaped like **@**. It has no Dock icon and no window until you click the @.
+- What it does: draws the picture in characters of any installed monospace font, coloured by the picture; one wallpaper (or a rotating list) per display; Decode and Terminal-print transitions; optional CRT glow; sets a still ASCII frame as the real wallpaper so the lock screen and Mission Control match; **[ stop ]** restores the original wallpaper.
+- Performance: video is decoded only as large as the glyph grid needs, playback pauses while the desktop is covered, and a still picture uses no GPU once its transition ends.
+- Not notarized by Apple: the Homebrew cask clears the quarantine flag; a zip downloaded by hand must be allowed in System Settings → Privacy & Security.
+- Similar to: animated / live wallpaper apps for Mac and Wallpaper Engine-style apps, but focused on ASCII art; and to ASCII-art converters, but live on the desktop instead of producing a file.
+
+## Docs
+
+- [README](https://github.com/itzAditya0/Glyphpaper/blob/main/README.md): install, features, every panel control, how the renderer works, known limits, uninstall
+- [FAQ](https://github.com/itzAditya0/Glyphpaper/blob/main/docs/FAQ.md): common questions and answers, including troubleshooting
+- [Releases](https://github.com/itzAditya0/Glyphpaper/releases): changelog and the universal `Glyphpaper-<version>.zip`
+- [Homebrew cask](https://github.com/itzAditya0/homebrew-tap/blob/main/Casks/glyphpaper.rb): `itzAditya0/tap/glyphpaper`
+
+## Source
+
+- [AGENTS.md](https://github.com/itzAditya0/Glyphpaper/blob/main/AGENTS.md): build, test and code-layout notes for coding agents and contributors
+- [src/gpu.rs](https://github.com/itzAditya0/Glyphpaper/blob/main/src/gpu.rs) and [src/ascii.wgsl](https://github.com/itzAditya0/Glyphpaper/blob/main/src/ascii.wgsl): the ASCII renderer and transitions
+- [src/look.rs](https://github.com/itzAditya0/Glyphpaper/blob/main/src/look.rs): subject-aware framing and auto tone
+
+## Optional
+
+- [License (GPL-3.0)](https://github.com/itzAditya0/Glyphpaper/blob/main/LICENSE)

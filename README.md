@@ -19,7 +19,8 @@
   <a href="#install"><b>Install</b></a> ·
   <a href="#what-it-does"><b>What it does</b></a> ·
   <a href="#controls"><b>Controls</b></a> ·
-  <a href="#how-it-works"><b>How it works</b></a>
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="docs/FAQ.md"><b>FAQ</b></a>
 </p>
 
 <p align="center">
@@ -206,6 +207,10 @@ cargo run                    # run without bundling (launch at login is unavaila
 4. Installed with Homebrew: `brew uninstall --cask glyphpaper`. Add `--zap` to also remove everything Glyphpaper stored (settings, its copies of your media, the exported stills, the backup of your original wallpaper and the installed screen saver) and its preferences.
 5. Built from source: delete `Glyphpaper.app`, `~/Library/Application Support/Glyphpaper`, `~/Library/Preferences/dev.glyphpaper.app.plist` and `~/Library/Screen Savers/Glyphpaper.saver`.
 </details>
+
+## FAQ
+
+Where the app went after installing, video and GIF wallpapers, multiple monitors, battery use, how it compares to other live-wallpaper apps and more: see [docs/FAQ.md](docs/FAQ.md).
 
 ## Credits
 
