@@ -11,6 +11,8 @@ use std::time::Instant;
 /// Non-sRGB on purpose: the shader works on gamma-encoded colors end to end, as egui expects.
 pub const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const HALO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const HALO_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
 const MAX_PROMPT: usize = 256;
 const CELL_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
@@ -27,10 +29,13 @@ pub struct Gpu {
     glow: wgpu::ComputePipeline,
     ascii_surface: wgpu::RenderPipeline,
     ascii_offscreen: wgpu::RenderPipeline,
+    /// The CRT glow's light, drawn at half resolution.
+    halo: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
 
 impl Gpu {
+    #[allow(clippy::new_without_default)] // opens the GPU: not something to do by default
     pub fn new() -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
@@ -53,9 +58,9 @@ impl Gpu {
             })
         };
         let (cells, tone, glow) = (compute("cells"), compute("tone"), compute("glow"));
-        let ascii = |format: wgpu::TextureFormat| {
+        let fullscreen = |fs: &str, format: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ascii"),
+                label: Some(fs),
                 layout: None,
                 vertex: wgpu::VertexState {
                     module: &module,
@@ -68,7 +73,7 @@ impl Gpu {
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some("fs"),
+                    entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(format.into())],
                 }),
@@ -76,14 +81,15 @@ impl Gpu {
                 cache: None,
             })
         };
-        let ascii_surface = ascii(SURFACE_FORMAT);
-        let ascii_offscreen = ascii(OFFSCREEN_FORMAT);
+        let ascii_surface = fullscreen("fs", SURFACE_FORMAT);
+        let ascii_offscreen = fullscreen("fs", OFFSCREEN_FORMAT);
+        let halo = fullscreen("halo_fs", HALO_FORMAT);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { instance, adapter, device, queue, cells, tone, glow, ascii_surface, ascii_offscreen, sampler }
+        Self { instance, adapter, device, queue, cells, tone, glow, ascii_surface, ascii_offscreen, halo, sampler }
     }
 
     /// Configure a window surface. `transparent` keeps alpha for the glass panel.
@@ -278,6 +284,8 @@ pub struct Ascii {
     glow: wgpu::Texture,
     /// Each cell's glyph and color as drawn, for the CRT halo.
     shown: wgpu::Texture,
+    /// The CRT glow's light at half the target size (1 x 1 while the glow is off).
+    halo: wgpu::Texture,
     old: wgpu::Texture,
     source: Option<wgpu::Texture>,
     /// `Frame::turns` of `source`.
@@ -312,6 +320,7 @@ impl Ascii {
             cells: gpu.texture("cells", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             glow: gpu.texture("glow", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             shown: gpu.texture("shown", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
+            halo: gpu.texture("halo", [1, 1], HALO_FORMAT, HALO_USAGE),
             old: gpu.texture("old", [1, 1], wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE),
             source: None,
             turns: 0,
@@ -353,6 +362,10 @@ impl Ascii {
             self.glow = gpu.texture("glow", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
             self.shown = gpu.texture("shown", grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
         }
+        let halo = if settings.crt { [size[0].div_ceil(2), size[1].div_ceil(2)] } else { [1, 1] };
+        if [self.halo.width(), self.halo.height()] != halo {
+            self.halo = gpu.texture("halo", halo, HALO_FORMAT, HALO_USAGE);
+        }
         self.settings = settings.clone();
         self.size = size;
         self.scale = scale;
@@ -390,6 +403,17 @@ impl Ascii {
         };
         gpu.write(&tex, &frame.data, 4);
         tex
+    }
+
+    /// The longest side, in source pixels, a `src`-sized picture needs for every cell to
+    /// still get its 4 x 4 samples at the current framing. Decoding video bigger is waste.
+    pub fn side_needed(&self, src: [u32; 2], turns: u8, look: &Look) -> u32 {
+        let upright = if turns % 2 == 1 { [src[1], src[0]] } else { src };
+        let view = look::view(look, upright, self.size, self.settings.shape);
+        let (w, h) = (upright[0].max(1) as f32, upright[1].max(1) as f32);
+        // The screen spans `scale` of the picture, over `grid` cells of 4 samples each.
+        let k = (4.0 * self.grid[0] as f32 / (view.scale[0] * w)).max(4.0 * self.grid[1] as f32 / (view.scale[1] * h));
+        (k * w.max(h)).ceil() as u32
     }
 
     /// Frame and tone by this analysis from now on (call when the media changes).
@@ -528,11 +552,39 @@ impl Ascii {
                     entry(10, wgpu::BindingResource::TextureView(&shown)),
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&gpu.glow);
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&gpu.glow);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(self.grid[0].div_ceil(8), self.grid[1].div_ceil(8), 1);
+            }
+            let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("halo"),
+                layout: &gpu.halo.get_bind_group_layout(0),
+                entries: &[
+                    entry(0, self.uniforms.as_entire_binding()),
+                    entry(2, wgpu::BindingResource::Sampler(&gpu.sampler)),
+                    entry(6, wgpu::BindingResource::TextureView(&atlas)),
+                    entry(9, wgpu::BindingResource::TextureView(&glow)),
+                    entry(11, wgpu::BindingResource::TextureView(&shown)),
+                ],
+            });
+            let halo = view(&self.halo);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("halo"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &halo,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&gpu.halo);
             pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(self.grid[0].div_ceil(8), self.grid[1].div_ceil(8), 1);
+            pass.draw(0..3, 0..1);
         }
+        let halo = view(&self.halo);
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ascii"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -543,8 +595,7 @@ impl Ascii {
                 entry(6, wgpu::BindingResource::TextureView(&atlas)),
                 entry(7, self.glyphs.as_entire_binding()),
                 entry(2, wgpu::BindingResource::Sampler(&gpu.sampler)),
-                entry(9, wgpu::BindingResource::TextureView(&glow)),
-                entry(11, wgpu::BindingResource::TextureView(&shown)),
+                entry(14, wgpu::BindingResource::TextureView(&halo)),
             ],
         });
         {
@@ -595,6 +646,23 @@ mod tests {
         // MacBook Air 13" @2x with 12x24 px cells: whole cells only.
         assert_eq!(grid([2560, 1664], [12, 24]), [213, 69]);
         assert_eq!(grid([5, 5], [12, 24]), [1, 1]);
+    }
+
+    #[test]
+    fn video_decodes_only_as_big_as_the_framing_needs() {
+        let gpu = Gpu::new();
+        let ascii = Ascii::new(&gpu, &Settings::default(), [1280, 720], 1.0).unwrap();
+        let rows = ascii.grid[1];
+        // A portrait clip shown at full height needs 4 samples per cell each way (cells are
+        // narrow, so across is what binds): far below the 1280 px it decoded at before.
+        let side = ascii.side_needed([720, 1280], 0, &Look::default());
+        assert!(side >= 4 * rows && side < 520, "{side} for {rows} rows");
+        // Stored sideways with a quarter turn: same answer.
+        assert_eq!(ascii.side_needed([1280, 720], 1, &Look::default()), side);
+        // A landscape clip filling the screen needs 4 px per column.
+        let cols = ascii.grid[0];
+        let wide = ascii.side_needed([1920, 1080], 0, &Look::default());
+        assert!(wide >= 4 * cols && wide < 4 * cols + 8, "{wide} for {cols} cols");
     }
 
     #[test]

@@ -329,9 +329,21 @@ fn blur(uv: vec2<f32>, r: f32) -> vec3<f32> {
     return sum / 4.0;
 }
 
+// ---------- halo pass: the glow light, at half resolution ----------
+// It's soft by nature, so a quarter of the pixels is plenty, and it was most of the CRT cost.
+
+@group(0) @binding(14) var halo_in: texture_2d<f32>;
+
+@fragment
+fn halo_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let origin = floor((u.surface - u.grid * u.cell) * 0.5);
+    let p = pos.xy * 2.0 - origin;
+    let g = halo(p) * HALO + blur(p / (u.grid * u.cell), 1.5) * BLOOM;
+    return vec4<f32>(min(g, vec3<f32>(1.0)), 1.0);
+}
+
 fn crt(base: vec3<f32>, p: vec2<f32>, pos: vec2<f32>) -> vec3<f32> {
-    let uv = p / (u.grid * u.cell);
-    let g = halo(p) * HALO + blur(uv, 1.5) * BLOOM;
+    let g = textureSampleLevel(halo_in, src_sampler, pos / u.surface, 0.0).rgb;
     // Screen blend: light adds without blowing glyph cores past white.
     var c = 1.0 - (1.0 - base) * (1.0 - min(g, vec3<f32>(1.0)));
     c *= 1.0 - SCANLINE * step(0.66, fract(pos.y / 3.0));

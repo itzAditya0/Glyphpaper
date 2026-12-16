@@ -1,14 +1,11 @@
 //! Glyphpaper: photos, videos and GIFs as live ASCII wallpapers.
 #![deny(unsafe_code)]
 
-mod atlas;
-mod gpu;
-mod look;
-mod media;
+mod install;
 mod panel;
-mod platform;
 mod screens;
-mod store;
+
+use glyphpaper::{atlas, gpu, look, media, platform, store};
 
 use egui_winit::winit;
 use panel::{Action, MonitorInfo, Panel};
@@ -37,6 +34,8 @@ struct App {
     panel: Option<Panel>,
     tray: Option<tray_icon::TrayIcon>,
     next_poll: Instant,
+    /// A screen saver change running on its own thread (it restarts WallpaperAgent).
+    saver_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 fn main() {
@@ -58,6 +57,7 @@ fn main() {
         panel: None,
         tray: None,
         next_poll: Instant::now(),
+        saver_job: None,
     };
     event_loop.run_app(&mut app).expect("event loop");
 }
@@ -314,6 +314,19 @@ impl App {
                     }
                 }
                 Action::Login(on) => platform::set_login_item(on),
+                Action::Saver(on) if self.saver_job.is_none() => {
+                    let dir = self.store.dir().to_owned();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(if on { install::turn_on(&dir) } else { install::turn_off(&dir) });
+                    });
+                    self.saver_job = Some(rx);
+                    if let Some(p) = &mut self.panel {
+                        p.saver_busy = true;
+                    }
+                    Ok(())
+                }
+                Action::Saver(_) => Ok(()),
                 Action::Quit => {
                     el.exit();
                     Ok(())
@@ -392,6 +405,17 @@ impl ApplicationHandler<UserEvent> for App {
             self.sync_screens(el);
             self.next_poll = now + MONITOR_POLL;
         }
+        if let Some(done) = self.saver_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.saver_job = None;
+            if let Some(p) = &mut self.panel {
+                p.saver_busy = false;
+                p.saver = install::state();
+                p.request_redraw();
+            }
+            if let Err(e) = done {
+                self.report(e);
+            }
+        }
         let (due, next_rotation) = self.rotation();
         for (id, index) in due {
             if let Err(e) = self.show(el, &id, index) {
@@ -406,6 +430,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         let mut wake = next_rotation.map_or(self.next_poll, |t| t.min(self.next_poll));
+        if self.saver_job.is_some() {
+            wake = wake.min(now + Duration::from_millis(200));
+        }
         for screen in &mut self.screens {
             for t in [screen.next_deadline(), screen.still_due].into_iter().flatten() {
                 // Fresh clock: "due now" deadlines are built after `now`, so `t <= now` would

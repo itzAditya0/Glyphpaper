@@ -168,6 +168,11 @@ impl Store {
         }
     }
 
+    /// Our folder (config, copies, stills).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn entry(&mut self, id: &str) -> &mut Entry {
         self.screens.entry(id.to_owned()).or_default()
     }

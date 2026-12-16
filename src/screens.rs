@@ -61,6 +61,8 @@ impl Screen {
         let config = gpu.configure(&surface, [size.width, size.height], false);
         let mut ascii = Ascii::new(gpu, settings, [config.width, config.height], window.scale_factor() as f32)?;
         ascii.set_look(player.look);
+        let mut player = player;
+        fit_video(&ascii, &mut player);
         let native = platform::native_id(monitor);
         Ok(Self {
             id: platform::display_id(native),
@@ -107,6 +109,7 @@ impl Screen {
         self.ascii.set_look(player.look);
         self.player = player;
         self.apply_settings(gpu, settings)?;
+        fit_video(&self.ascii, &mut self.player);
         self.begin_transition(gpu, label, settings.transition_secs);
         Ok(())
     }
@@ -114,6 +117,7 @@ impl Screen {
     pub fn apply_settings(&mut self, gpu: &Gpu, settings: &Settings) -> Result<(), String> {
         let size = [self.config.width, self.config.height];
         self.ascii.configure(gpu, settings, size, self.window.scale_factor() as f32)?;
+        fit_video(&self.ascii, &mut self.player);
         self.redraw = true;
         self.still_due = Some(Instant::now() + Duration::from_secs(1));
         Ok(())
@@ -130,6 +134,7 @@ impl Screen {
         if let Err(e) = self.ascii.resize(gpu, [self.config.width, self.config.height], scale) {
             eprintln!("glyphpaper: resize: {e}");
         }
+        fit_video(&self.ascii, &mut self.player);
         self.redraw = true;
         self.still_due = Some(Instant::now() + Duration::from_secs(1));
     }
@@ -194,4 +199,11 @@ impl Screen {
         gpu.queue.present(frame);
         self.redraw = false;
     }
+}
+
+/// Decode a video only as big as this screen's cells need.
+fn fit_video(ascii: &Ascii, player: &mut Player) {
+    let f = player.current();
+    let side = ascii.side_needed([f.width, f.height], f.turns, &player.look);
+    player.fit_video(side);
 }

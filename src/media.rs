@@ -69,6 +69,7 @@ pub struct Player {
     pub look: Look,
     /// A video's look over its whole length, arriving from a background read.
     scan: Option<Scan>,
+    path: PathBuf,
 }
 
 /// A video's frames are read this small for its look...
@@ -120,6 +121,27 @@ fn scan(path: &Path) -> Scan {
 impl Player {
     /// Opens `path`, decoding at most `max_side` px on the longest side.
     pub fn open(path: &Path, max_side: u32) -> Result<Self, String> {
+        Self::open_with(path, max_side, true)
+    }
+
+    /// Decode a video at `side` px on its longest side (what the screen's cells need, up to
+    /// the usual cap) when that's well off what it decodes now: fewer pixels to copy and
+    /// upload every frame, or enough again after the font got smaller. Restarts the video;
+    /// keeps its look (and the scan for it).
+    pub fn fit_video(&mut self, side: u32) {
+        let Source::Video { shown, .. } = &self.source else { return };
+        let side = side.clamp(64, VIDEO_SIDE);
+        let now = shown.width.max(shown.height);
+        if (side as f32 / now as f32 - 1.0).abs() < 0.25 {
+            return;
+        }
+        if let Ok(fitted) = Self::open_with(&self.path.clone(), side, false) {
+            let (look, scan) = (self.look, self.scan.take());
+            *self = Self { look, scan, ..fitted };
+        }
+    }
+
+    fn open_with(path: &Path, max_side: u32, scan_video: bool) -> Result<Self, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if !is_supported(path) {
             return Err(format!("unsupported file type: {name}"));
@@ -150,9 +172,9 @@ impl Player {
                 let looks: Vec<Look> = frames.iter().step_by(step).map(look::analyze).collect();
                 (look::combine(&looks), None)
             }
-            Source::Video { shown, .. } => (look::analyze(shown), Some(scan(path))),
+            Source::Video { shown, .. } => (look::analyze(shown), scan_video.then(|| scan(path))),
         };
-        Ok(Self { source, clock, fresh: true, look, scan })
+        Ok(Self { source, clock, fresh: true, look, scan, path: path.to_owned() })
     }
 
     /// The video's whole-length look, once, when its background read finishes.
@@ -281,7 +303,7 @@ mod tests {
     fn video_deadline_sees_decoded_frames_without_a_draw() {
         let (tx, rx) = std::sync::mpsc::sync_channel(3);
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false, look: Look::default(), scan: None };
+        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None }, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() };
 
         // Nothing decoded yet: re-check soon rather than never.
         let soon = player.next_deadline().unwrap();
@@ -312,7 +334,7 @@ mod tests {
         // Two 100 ms frames; the clock reads 150 ms.
         let clock = Clock { base: Duration::from_millis(150), since: Some(Instant::now()) };
         let source = Source::Gif { frames: vec![frame(0.1), frame(0.1)], total: 0.2, index: 0 };
-        let mut player = Player { source, clock, fresh: false, look: Look::default(), scan: None };
+        let mut player = Player { source, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() };
         // Frame 0 is still on screen but over: draw now.
         assert!(player.next_deadline().unwrap() <= Instant::now());
         // Frame 1 is on screen: next change at 200 ms, ~50 ms from now.

@@ -94,7 +94,8 @@ The screen is cut into character cells. Each cell's average brightness picks a g
 - **Any picture fits.** A phone wallpaper or album cover on a wide screen keeps its subject whole: Glyphpaper finds the subject and crops only empty background, and where bars can't be avoided they match the picture's background and its edges fade into them. Videos and GIFs are read across their whole length, so a subject that moves stays in frame.
 - **Tuned per picture.** Auto tone reads each picture's levels, so dark film stills, neon album art and busy illustrations all use the full glyph ramp.
 - **Several wallpapers, changing on their own.** Keep a list per display and change every 5 minutes to every day, or any number of minutes, in order or shuffled.
-- **Costs almost nothing.** Video is shrunk in the hardware decoder, playback pauses while the desktop is covered, and a still photo uses no GPU once its transition ends.
+- **Costs almost nothing.** Video is decoded only as large as the glyph grid needs (the hardware decoder does the shrinking), the CRT glow is lit at half resolution, playback pauses while the desktop is covered, and a still photo uses no GPU once its transition ends.
+- **Screen saver too.** One switch makes your wallpapers the macOS screen saver, each display showing its own, and turning it off puts your old screen saver back.
 - **Lock screen matches.** It also sets a still ASCII frame as your real wallpaper, for the lock screen and Mission Control.
 - **Undo anytime.** **[ stop ]** puts your original wallpaper back, even if you've moved that file since.
 - **Launch at login** restores everything when you sign in.
@@ -121,6 +122,7 @@ Every file you set joins that display's **wallpapers** list. **+ add** (or dropp
 | **speed** | Length of the set transition | 0.5 – 6 s |
 | **shape** | **auto** keeps the subject whole: the whole picture if it fits, else crops empty background, else bars in the picture's background color. **fill** covers the screen, cropping around the subject. **fit** shows the whole picture. | auto / fill / fit |
 | **tone** | **auto** sets black and white points, midtones and local contrast from the picture, with a faint tint behind dense glyphs. **manual** leaves the picture as it is. | auto / manual |
+| **saver** | **on** makes Glyphpaper the macOS screen saver (installed for you); **off** puts back the one you had | off / on |
 | **glow** | **crt** makes glyphs glow like a phosphor screen, with faint scanlines and darker corners | off / crt |
 | **launch at login** | Restores your wallpapers at login (when running `Glyphpaper.app`) | on / off |
 
@@ -165,6 +167,8 @@ The transitions run in the same fragment shader. Settings, copies of your files,
 | `src/look.rs` | reads a picture: background, subject, levels; framing for each screen shape |
 | `src/panel.rs` | the menu-bar panel ([egui](https://github.com/emilk/egui)) |
 | `src/store.rs` | settings, wallpaper lists and the app's own files |
+| `src/saver.rs`, `saver/` | the screen saver: a C API over the renderer, and the Swift `ScreenSaverView` that drives it |
+| `src/install.rs` | installs the saver and switches macOS's screen saver to it and back |
 | `src/platform/` | all macOS-specific code |
 
 `unsafe` is denied crate-wide and allowed only in `src/platform/macos*.rs`, which wrap AppKit, ImageIO, AVFoundation and ServiceManagement through [objc2](https://github.com/madsmtm/objc2). A Linux or Windows port would add a sibling module there.

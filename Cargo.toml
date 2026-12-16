@@ -3,6 +3,10 @@ name = "glyphpaper"
 version = "0.7.0"
 edition = "2024"
 
+# The app, plus the same renderer as a static library for Glyphpaper.saver (saver/).
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
 egui = "0.38"
@@ -10,6 +14,7 @@ egui-wgpu = "0.38"
 egui-winit = "0.38"
 font-kit = "0.14"
 pathfinder_geometry = "0.5"
+plist = "1"
 png = "0.18.1"
 pollster = "1.0.3"
 rfd = "0.18"
