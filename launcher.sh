@@ -1,6 +1,10 @@
 #!/bin/sh
 # Shipped inside the app as Contents/Resources/glyphpaper (Homebrew links it onto PATH).
-if pgrep -xq Glyphpaper; then
+if [ $# -gt 0 ]; then
+  echo "glyphpaper takes no arguments: it starts Glyphpaper" >&2
+  exit 2
+fi
+if pgrep -xqU "$(id -u)" Glyphpaper; then
   echo "Glyphpaper is already running: click @ in the menu bar."
   exit 0
 fi

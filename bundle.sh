@@ -9,18 +9,19 @@ case "$1" in
 esac
 APP=build/Glyphpaper.app
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [ "$1" = release ]; then
   cargo build --release --target aarch64-apple-darwin
   # The x86_64 link autolinks @rpath/libswiftCoreMedia.dylib with no LC_RPATH; point it at the system Swift libs.
   RUSTFLAGS="-C link-arg=-Wl,-rpath,/usr/lib/swift" cargo build --release --target x86_64-apple-darwin
   lipo -create target/aarch64-apple-darwin/release/glyphpaper \
-    target/x86_64-apple-darwin/release/glyphpaper -output "$APP/Contents/MacOS/Glyphpaper"
+    target/x86_64-apple-darwin/release/glyphpaper -output build/Glyphpaper.bin
 else
   cargo build --release
-  cp target/release/glyphpaper "$APP/Contents/MacOS/Glyphpaper"
+  cp target/release/glyphpaper build/Glyphpaper.bin
 fi
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mv build/Glyphpaper.bin "$APP/Contents/MacOS/Glyphpaper"
 install -m 755 launcher.sh "$APP/Contents/Resources/glyphpaper"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -44,6 +45,6 @@ echo "built $APP"
 if [ "$1" = release ]; then
   ZIP=build/Glyphpaper-$VERSION.zip
   rm -f "$ZIP"
-  ditto -c -k --keepParent "$APP" "$ZIP"
+  ditto -c -k --norsrc --keepParent "$APP" "$ZIP"
   echo "sha256 $(shasum -a 256 "$ZIP" | cut -d' ' -f1)  $ZIP"
 fi
