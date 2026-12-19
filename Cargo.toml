@@ -2,9 +2,9 @@
 name = "glyphpaper"
 version = "0.8.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 description = "Turn any photo, GIF or video into a live ASCII-art wallpaper on macOS"
 repository = "https://github.com/itzAditya0/Glyphpaper"
-homepage = "https://github.com/itzAditya0/Glyphpaper"
 readme = "README.md"
 keywords = ["ascii-art", "wallpaper", "macos", "live-wallpaper", "wgpu"]
 categories = ["graphics", "multimedia::video", "multimedia::images"]
