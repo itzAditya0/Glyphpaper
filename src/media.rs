@@ -37,6 +37,10 @@ pub fn is_supported(path: &Path) -> bool {
     VIDEO_EXTS.contains(&e.as_str()) || IMAGE_EXTS.contains(&e.as_str())
 }
 
+/// A video frame this far behind the clock means playback stalled (the display slept, the GPU
+/// surface was lost, the decoder restarted a loop), not that we're a few frames late.
+const STALL: f64 = 0.25;
+
 /// Pause-aware playback clock.
 struct Clock {
     base: Duration,
@@ -46,6 +50,13 @@ struct Clock {
 impl Clock {
     fn now(&self) -> f64 {
         (self.base + self.since.map_or(Duration::ZERO, |s| s.elapsed())).as_secs_f64()
+    }
+    /// Make the clock read `t` from now on, keeping it paused if it is.
+    fn rebase(&mut self, t: f64) {
+        self.base = Duration::from_secs_f64(t.max(0.0));
+        if self.since.is_some() {
+            self.since = Some(Instant::now());
+        }
     }
     /// Wall-clock instant at which the clock will read `t` (None while paused).
     fn instant_at(&self, t: f64) -> Option<Instant> {
@@ -202,7 +213,7 @@ impl Player {
 
     /// Advance to wall-clock time; returns a frame only when it differs from the last one returned.
     pub fn poll(&mut self) -> Option<&Frame> {
-        let t = self.clock.now();
+        let mut t = self.clock.now();
         let changed = match &mut self.source {
             Source::Still { .. } => false,
             Source::Gif { frames, total, index } => {
@@ -211,6 +222,15 @@ impl Player {
             }
             Source::Video { rx, shown, next, .. } => {
                 let mut changed = false;
+                // After a stall every queued frame is late, and dropping late frames would play
+                // them all at decode speed (a 3-4x fast-forward). Resume from the next frame instead.
+                if next.is_none() {
+                    *next = rx.try_recv().ok();
+                }
+                if let Some(f) = next.as_ref().filter(|f| t - f.time > STALL) {
+                    t = f.time;
+                    self.clock.rebase(t);
+                }
                 loop {
                     if next.is_none() {
                         match rx.try_recv() {
@@ -346,6 +366,50 @@ mod tests {
             *next = None;
         }
         assert_eq!(player.next_deadline(), None);
+    }
+
+    fn video_player(clock: Clock) -> (std::sync::mpsc::SyncSender<Frame>, Player) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let source = Source::Video { rx, shown: frame(0.0), next: None, asked: 1280 };
+        (tx, Player { source, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() })
+    }
+
+    #[test]
+    fn a_stalled_video_resumes_at_normal_speed_instead_of_racing_to_catch_up() {
+        // The clock ran 5 s while nothing was drawn (display asleep, surface lost) and the
+        // decoder parked 6 frames in. They're all "late"; playing through them at decode
+        // speed is the 3-4x fast-forward. The next frame in sequence is shown, and time goes on from it.
+        let clock = Clock { base: Duration::from_secs(5), since: Some(Instant::now()) };
+        let (tx, mut player) = video_player(clock);
+        for i in 1..=6 {
+            tx.send(frame(i as f64 * 0.04)).unwrap();
+        }
+        let shown = player.poll().expect("a frame is due").time;
+        assert!((shown - 0.04).abs() < 1e-9, "showed frame at {shown} s, not the next one in sequence");
+        assert!(player.clock.now() < 0.1, "clock is back with the video, at {} s", player.clock.now());
+        assert!(player.poll().is_none(), "the rest wait for their own time");
+    }
+
+    #[test]
+    fn a_paused_stalled_video_stays_paused_after_resyncing() {
+        let clock = Clock { base: Duration::from_secs(5), since: None };
+        let (tx, mut player) = video_player(clock);
+        tx.send(frame(0.04)).unwrap();
+        player.poll();
+        assert!(player.clock.since.is_none());
+        assert!((player.clock.now() - 0.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_video_a_little_behind_catches_up_by_dropping_frames() {
+        // A short hiccup (a loop restart, a busy frame) is made up by skipping, not by a jump in time.
+        let clock = Clock { base: Duration::from_millis(1000), since: Some(Instant::now()) };
+        let (tx, mut player) = video_player(clock);
+        for t in [0.90, 0.95, 1.0] {
+            tx.send(frame(t)).unwrap();
+        }
+        assert!((player.poll().unwrap().time - 1.0).abs() < 1e-9, "shows the newest frame that is due");
+        assert!(player.clock.now() >= 1.0, "the clock was not moved");
     }
 
     #[test]
