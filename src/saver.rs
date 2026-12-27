@@ -113,8 +113,14 @@ impl Saver {
             .map_err(|e| e.to_string())?;
         let config = gpu.configure(&surface, size, false);
         let stamp = modified(&dir);
-        let id = platform::display_id(display);
-        let (settings, media, candidates) = pick(&Store::load(dir.clone()), &id);
+        let store = Store::load(dir.clone());
+        // Which settings are this display's depends on the others: identical ones share an id.
+        let displays = platform::displays();
+        let id = displays.iter().position(|d| d.native == display).map_or_else(
+            || platform::display(display).id, // the System Settings preview
+            |i| store.keys(&displays).swap_remove(i),
+        );
+        let (settings, media, candidates) = pick(&store, &id);
         let ascii = Ascii::new(gpu, &settings, [config.width, config.height], scale)?;
         let mut me = Self {
             surface,

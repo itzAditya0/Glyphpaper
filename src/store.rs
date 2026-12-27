@@ -1,6 +1,7 @@
 //! Per-screen config + the app's own copies of media and wallpaper stills.
 
 use crate::look::Shape;
+use crate::platform::Display;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -68,11 +69,15 @@ pub struct Entry {
     pub original_copy: Option<PathBuf>,
     /// The still we last set as the real wallpaper.
     pub still: Option<PathBuf>,
+    /// Which physical monitor this is, to tell identical ones apart.
+    pub monitor: Option<String>,
 }
 
 pub struct Store {
     dir: PathBuf,
     pub screens: BTreeMap<String, Entry>,
+    /// config.json was there but couldn't be used.
+    damaged: bool,
 }
 
 fn stamp() -> u128 {
@@ -120,15 +125,18 @@ impl Store {
 
     pub fn load(dir: PathBuf) -> Self {
         let fresh = || serde_json::Value::Object(Default::default());
+        let mut damaged = false;
         let json = match fs::read(dir.join("config.json")) {
             // First launch: nothing saved yet, nothing to report.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(),
             Err(e) => {
                 eprintln!("glyphpaper: couldn't read config: {e}");
+                damaged = true;
                 fresh()
             }
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 eprintln!("glyphpaper: ignoring unreadable config: {e}");
+                damaged = true;
                 fresh()
             }),
         };
@@ -136,6 +144,7 @@ impl Store {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("glyphpaper: ignoring unreadable config: {e}");
+                damaged = true;
                 BTreeMap::new()
             }
         };
@@ -154,7 +163,58 @@ impl Store {
                 e.playlist.push(Item { path: media, name: format!("earlier wallpaper.{ext}") });
             }
         }
-        Self { dir, screens }
+        Self { dir, screens, damaged }
+    }
+
+    /// Move a config we couldn't use out of the way, so the next save doesn't replace it.
+    /// Returns what to tell the user. (The app does this; the screen saver only reads.)
+    pub fn keep_damaged(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.damaged) {
+            return None;
+        }
+        let name = format!("config.damaged-{}.json", stamp());
+        Some(match fs::rename(self.dir.join("config.json"), self.dir.join(&name)) {
+            Ok(()) => format!("your settings couldn't be read, so Glyphpaper started fresh. The old ones are kept as {name} in {}", self.dir.display()),
+            Err(e) => format!("your settings couldn't be read ({e}), so Glyphpaper started fresh"),
+        })
+    }
+
+    /// Which entry each connected display uses. A display is its model and serial number
+    /// (`display.id`); identical ones without serials share that, so the extra ones get
+    /// `-2`, `-3`... and keep theirs by the UUID macOS gives each.
+    pub fn keys(&self, displays: &[Display]) -> Vec<String> {
+        let candidates = |d: &Display| {
+            let id = d.id.clone();
+            (1..=displays.len().max(self.screens.len()) + 1).map(move |n| if n == 1 { id.clone() } else { format!("{id}-{n}") })
+        };
+        let owner = |key: &String| self.screens.get(key).and_then(|e| e.monitor.as_ref());
+        // First the ones we know, then the rest take what no connected display uses (a lone
+        // monitor keeps its settings even if macOS gives it a new UUID on another port).
+        let mut keys: Vec<Option<String>> =
+            displays.iter().map(|d| candidates(d).find(|k| !d.uuid.is_empty() && owner(k) == Some(&d.uuid))).collect();
+        for (i, d) in displays.iter().enumerate() {
+            if keys[i].is_none() {
+                keys[i] = candidates(d).find(|k| !keys.iter().flatten().any(|used| used == k));
+            }
+        }
+        keys.into_iter().zip(displays).map(|(k, d)| k.unwrap_or_else(|| d.id.clone())).collect()
+    }
+
+    /// `keys`, remembering which monitor got which.
+    pub fn claim(&mut self, displays: &[Display]) -> Vec<String> {
+        let keys = self.keys(displays);
+        let mut changed = false;
+        for (key, d) in keys.iter().zip(displays) {
+            let entry = self.entry(key);
+            if entry.monitor.as_ref() != Some(&d.uuid) {
+                entry.monitor = Some(d.uuid.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
+        keys
     }
 
     pub fn save(&self) {
@@ -293,6 +353,50 @@ mod tests {
         // Old configs missing new fields still load.
         fs::write(dir.join("config.json"), r#"{"abc":{"media":null}}"#).unwrap();
         assert_eq!(Store::load(dir.clone()).settings("abc"), Settings::default());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_config_is_kept_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("glyphpaper-damaged-{}", stamp()));
+        fs::create_dir_all(&dir).unwrap();
+        // Cut short, and readable JSON that isn't ours.
+        for bad in [r#"{"abc":{"playlist":[{"path":"/m/a.gif""#, r#"{"abc":{"settings":{"shape":"Hexagon"}}}"#] {
+            fs::write(dir.join("config.json"), bad).unwrap();
+            let mut store = Store::load(dir.clone());
+            let told = store.keep_damaged().expect("says so");
+            store.save();
+            let kept = fs::read_dir(&dir).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("config.damaged-")).unwrap();
+            assert_eq!(fs::read_to_string(kept.path()).unwrap(), bad);
+            assert!(told.contains(&*kept.file_name().to_string_lossy()));
+            assert_eq!(store.keep_damaged(), None, "once");
+            fs::remove_file(kept.path()).unwrap();
+        }
+        assert_eq!(Store::load(dir.clone()).keep_damaged(), None, "a good config is left alone");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(Store::load(dir).keep_damaged(), None, "so is a first launch");
+    }
+
+    #[test]
+    fn identical_monitors_keep_their_own_settings() {
+        let dir = std::env::temp_dir().join(format!("glyphpaper-twins-{}", stamp()));
+        let d = |id: &str, uuid: &str| Display { native: 0, id: id.into(), uuid: uuid.into() };
+        let (left, right, laptop) = (d("m", "L"), d("m", "R"), d("lap", "X"));
+        let mut store = Store::load(dir.clone());
+        assert_eq!(store.claim(&[laptop.clone(), left.clone(), right.clone()]), ["lap", "m", "m-2"]);
+        // Any order, and either one alone (they wake one at a time), saved or not.
+        let store = Store::load(dir.clone());
+        assert_eq!(store.keys(&[right.clone(), laptop, left.clone()]), ["m-2", "lap", "m"]);
+        assert_eq!(store.keys(std::slice::from_ref(&right)), ["m-2"]);
+        // A monitor macOS gave a new UUID (another port) keeps its settings.
+        assert_eq!(store.keys(&[d("m", "new")]), ["m"]);
+        assert_eq!(store.keys(&[d("m", "new"), left]), ["m-2", "m"]);
+        // macOS gave no UUIDs: still one entry each.
+        assert_eq!(store.keys(&[d("m", ""), d("m", "")]), ["m", "m-2"]);
+        // Settings from before this: the one entry goes to one of them.
+        let mut old = Store::load(dir.join("none"));
+        old.entry("m").rotate_mins = 5;
+        assert_eq!(old.keys(&[right, d("m", "L")]), ["m", "m-2"]);
         let _ = fs::remove_dir_all(dir);
     }
 

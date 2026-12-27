@@ -35,7 +35,7 @@
 brew install --cask itzAditya0/tap/glyphpaper
 ```
 
-Then type `glyphpaper` in Terminal to start it, or open it from Applications. Update with `brew upgrade --cask glyphpaper`. Homebrew closes Glyphpaper before upgrading; start it again with `glyphpaper` if it doesn't come back.
+Then type `glyphpaper` in Terminal to start it, or open it from Applications. Update with `brew upgrade --cask glyphpaper`. Homebrew closes Glyphpaper before upgrading; start it again with `glyphpaper` if it doesn't come back. If Glyphpaper is your screen saver, that updates too the next time the app starts.
 
 Glyphpaper isn't notarized by Apple, so the cask clears macOS's quarantine flag; if you download the zip by hand, allow it in System Settings → Privacy & Security. If you built Glyphpaper yourself before, quit it and delete the old `/Applications/Glyphpaper.app` first (your settings stay), or add `--force` to `brew install --cask`.
 
@@ -192,7 +192,6 @@ cargo run                    # run without bundling (launch at login is unavaila
 
 - The lock screen and login window show the still frame, not the animation. macOS doesn't allow more.
 - The still frame is set on the current Space only. The live window itself shows on every Space.
-- Two identical monitors that report no serial number share one set of settings.
 - If your current wallpaper is an aerial (moving) one, or anything else Glyphpaper can't read, the first transition starts from black.
 - Launch at login works only for `Glyphpaper.app`, not `cargo run`.
 </details>

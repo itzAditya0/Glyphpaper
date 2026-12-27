@@ -38,7 +38,7 @@ Glyphpaper isn't notarized by Apple. The Homebrew cask clears the quarantine fla
 
 ### Can each monitor have its own wallpaper?
 
-Yes. Each display gets a tab in the panel with its own files and settings.
+Yes. Each display gets a tab in the panel with its own files and settings, even two identical monitors.
 
 ### Can it change wallpapers on a timer?
 
@@ -88,7 +88,7 @@ Converters turn an image into a text file or a picture. Glyphpaper renders live 
 brew upgrade --cask glyphpaper
 ```
 
-Homebrew closes Glyphpaper before upgrading; type `glyphpaper` to start it again if it doesn't come back.
+Homebrew closes Glyphpaper before upgrading; type `glyphpaper` to start it again if it doesn't come back. If Glyphpaper is your screen saver, that updates too the next time the app starts.
 
 ### How do I uninstall?
 

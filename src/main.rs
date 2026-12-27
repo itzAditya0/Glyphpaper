@@ -63,14 +63,14 @@ fn main() {
 }
 
 impl App {
-    fn monitors(el: &ActiveEventLoop) -> Vec<(String, MonitorHandle)> {
-        el.available_monitors()
-            .map(|m| (platform::display_id(platform::native_id(&m)), m))
-            .collect()
+    fn monitors(&mut self, el: &ActiveEventLoop) -> Vec<(String, MonitorHandle)> {
+        let monitors: Vec<_> = el.available_monitors().collect();
+        let displays: Vec<_> = monitors.iter().map(|m| platform::display(platform::native_id(m))).collect();
+        self.store.claim(&displays).into_iter().zip(monitors).collect()
     }
 
-    fn monitor_infos(&self, el: &ActiveEventLoop) -> Vec<MonitorInfo> {
-        Self::monitors(el)
+    fn monitor_infos(&mut self, el: &ActiveEventLoop) -> Vec<MonitorInfo> {
+        self.monitors(el)
             .into_iter()
             .map(|(id, m)| MonitorInfo {
                 live: self.screens.iter().any(|s| s.id == id),
@@ -84,8 +84,8 @@ impl App {
 
     /// Match wallpaper windows to the connected monitors: restore, follow, or drop them.
     fn sync_screens(&mut self, el: &ActiveEventLoop) {
-        let monitors = Self::monitors(el);
-        self.screens.retain(|s| monitors.iter().any(|(id, _)| *id == s.id));
+        let monitors = self.monitors(el);
+        self.screens.retain(|s| monitors.iter().any(|(id, m)| *id == s.id && platform::native_id(m) == s.native));
         for (id, monitor) in &monitors {
             if let Some(screen) = self.screens.iter().find(|s| &s.id == id) {
                 screen.fit_to(monitor);
@@ -95,7 +95,7 @@ impl App {
             let Some(media) = entry.media.clone() else { continue };
             let settings = entry.settings.clone();
             // No transition on restore: the real wallpaper already shows this picture.
-            match media::Player::open(&media, media::MAX_SIDE).and_then(|p| Screen::new(el, &self.gpu, monitor, &settings, p)) {
+            match media::Player::open(&media, media::MAX_SIDE).and_then(|p| Screen::new(el, &self.gpu, id, monitor, &settings, p)) {
                 Ok(screen) => self.screens.push(screen),
                 Err(e) => {
                     // Don't retry a broken file every poll; the still stays as the real wallpaper.
@@ -132,7 +132,8 @@ impl App {
 
     /// Show playlist item `index` on screen `id`, transitioning from what's there now.
     fn show(&mut self, el: &ActiveEventLoop, id: &str, index: usize) -> Result<(), String> {
-        let (_, monitor) = Self::monitors(el)
+        let (_, monitor) = self
+            .monitors(el)
             .into_iter()
             .find(|(m, _)| m == id)
             .ok_or("that display is no longer connected")?;
@@ -146,7 +147,7 @@ impl App {
         } else {
             let native = platform::native_id(&monitor);
             let current = platform::current_wallpaper(native);
-            let mut screen = Screen::new(el, &self.gpu, &monitor, &settings, player)?;
+            let mut screen = Screen::new(el, &self.gpu, id, &monitor, &settings, player)?;
             // Transition from the wallpaper macOS shows right now.
             let picture = current
                 .as_deref()
@@ -352,8 +353,20 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.tray = tray.build().inspect_err(|e| eprintln!("glyphpaper: tray icon: {e}")).ok();
         self.panel = Panel::new(el, &self.gpu).inspect_err(|e| eprintln!("glyphpaper: panel: {e}")).ok();
+        if let Some(told) = self.store.keep_damaged() {
+            self.report(told);
+        }
         self.sync_screens(el);
         self.next_poll = Instant::now() + MONITOR_POLL;
+        // The app was updated: bring the screen saver along, if it's in use.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(install::update());
+        });
+        self.saver_job = Some(rx);
+        if let Some(p) = &mut self.panel {
+            p.saver_busy = true;
+        }
         // First run: open the panel so the app isn't just an icon you might miss.
         if self.store.screens.values().all(|e| e.media.is_none())
             && let Some(p) = &mut self.panel
