@@ -1,0 +1,45 @@
+# Changelog
+
+What changed for people using Glyphpaper. Full notes and downloads are on the [releases page](https://github.com/itzAditya0/Glyphpaper/releases).
+
+## 1.0.0 (not released yet)
+
+- Terminal commands: `glyphpaper set`, `add`, `next`, `pause`, `resume`, `stop` and `status`.
+- Color themes: green phosphor, amber, white, or your macOS accent color.
+- Right-click **@** to pause, show the next wallpaper, pause on battery, or quit.
+
+## 0.9.2 (2026-12-27)
+
+- Settings that can't be read are kept aside, with a message, instead of being overwritten.
+- If Glyphpaper is your screen saver, it updates along with the app.
+- Two identical monitors keep separate settings.
+- Changing the text size on a video no longer makes the app wait.
+
+## 0.9.1 (2026-12-27)
+
+- Videos no longer play 3-4x too fast after the display sleeps or drawing stalls.
+
+## 0.9.0 (2026-12-19)
+
+- FAQ, `llms.txt` and `AGENTS.md`. The app is the same as 0.8.0.
+
+## 0.8.0 (2026-12-16)
+
+- Your wallpapers as the macOS screen saver (Apple silicon only).
+- A lighter CRT glow, and video decoded only as large as it needs to be.
+
+## 0.7.0 (2026-12-16)
+
+- Install and update with Homebrew, and start the app by typing `glyphpaper`.
+- One download for Apple silicon and Intel Macs.
+
+## 0.6.0 (2026-12-15)
+
+- Smart framing keeps a picture's subject whole on any screen shape.
+- Auto tone picks levels for each picture.
+- Several wallpapers per display, changing on a timer, in order or shuffled.
+- CRT glow.
+
+## 0.5.0 (2026-12-15)
+
+- First version: photos, GIFs and videos as live ASCII wallpapers, with Decode and Terminal print transitions and separate settings per display.

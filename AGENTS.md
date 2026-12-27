@@ -10,7 +10,7 @@ A macOS menu-bar app (Rust, edition 2024) that draws photos, GIFs and videos as 
 
 ```sh
 cargo test                    # unit tests, including real GPU renders (needs a Mac with Metal)
-cargo clippy --all-targets
+cargo clippy --all-targets    # GitHub runs both on every pull request, with warnings as errors
 cargo run                     # run unbundled; launch at login is unavailable this way
 ./bundle.sh                   # build/Glyphpaper.app, ad-hoc signed for this Mac
 ./bundle.sh release           # universal app + build/Glyphpaper-<version>.zip
@@ -24,7 +24,7 @@ The toolchain is pinned in `rust-toolchain.toml` and installs itself through rus
 - Keep macOS-specific code in `src/platform/`. A port to another OS adds a sibling module there.
 - The code has its own formatting style. Don't run `cargo fmt` over the whole tree.
 - Glyphpaper must stay offline: no network access, no telemetry.
-- When behaviour, controls or install steps change, update `README.md`, `docs/FAQ.md` and `llms.txt` together.
+- When behaviour, controls or install steps change, update `README.md`, `docs/FAQ.md` and `llms.txt` together, and add a line to `CHANGELOG.md`.
 
 ## Layout
 
@@ -39,6 +39,7 @@ The toolchain is pinned in `rust-toolchain.toml` and installs itself through rus
 | `src/panel.rs` | the menu-bar panel (egui) |
 | `src/store.rs` | settings, wallpaper lists, the app's own files |
 | `src/saver.rs`, `saver/` | screen saver: C API over the renderer + Swift `ScreenSaverView` (`saver/build.sh`) |
+| `src/control.rs` | the `glyphpaper` Terminal command (a Unix socket to the running app), and pausing |
 | `src/install.rs` | installs the saver and switches macOS's screen saver to it and back |
 | `src/platform/` | all macOS-specific code |
 

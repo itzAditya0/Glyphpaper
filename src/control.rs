@@ -117,7 +117,7 @@ pub fn run(args: &[String]) -> i32 {
     let request = match parse(args) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("glyphpaper: {e}\n\n{HELP}");
+            eprintln!("glyphpaper: {e} (see glyphpaper --help)");
             return 2;
         }
     };

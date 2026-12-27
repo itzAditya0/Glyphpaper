@@ -44,6 +44,18 @@ Yes. Each display gets a tab in the panel with its own files and settings, even 
 
 Yes. Every file you set joins that display's **wallpapers** list. With two or more, **change** picks how often the next one comes up (every 5, 15 or 30 minutes, hourly, every 6 hours, daily, or any number of minutes), and **shuffle** randomises the order.
 
+### Can I control it from the Terminal?
+
+Yes. `glyphpaper set cat.gif` shows a file, and `add`, `next`, `pause`, `resume`, `stop` and `status` do the rest. They act on every display unless you add `--display <n>`. `glyphpaper --help` lists them all.
+
+### Can the text be one color, like an old terminal?
+
+Yes. Set **color** in the panel to green phosphor, amber, white or your macOS accent color. Turn on **glow** for the full CRT look.
+
+### How do I pause it?
+
+Right-click the **@** and choose **Pause**, or type `glyphpaper pause`. **Pause on Battery** in the same menu does it for you whenever the Mac is unplugged.
+
 ### Which fonts can I use?
 
 Any monospace font installed on your Mac. Glyphpaper measures how much ink each character really has in that font and re-sorts its 70-character ramp to match.
@@ -68,7 +80,7 @@ Press **[ stop ]** on each display. Glyphpaper keeps a backup of your original w
 
 ### Does it drain the battery or heat up the Mac?
 
-It's built to cost little. It renders on the GPU with Metal, decodes video only as large as the glyph grid needs, pauses playback while the desktop is covered, and uses no GPU for a still photo once its transition ends. The CRT glow costs a little more, so leave **glow** off if you want the lightest setting.
+It's built to cost little. It renders on the GPU with Metal, decodes video only as large as the glyph grid needs, pauses playback while the desktop is covered, and uses no GPU for a still photo once its transition ends. To save more, right-click **@** and turn on **Pause on Battery**. The CRT glow costs a little more, so leave **glow** off if you want the lightest setting.
 
 ## Comparisons
 
