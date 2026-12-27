@@ -12,13 +12,16 @@ use objc2_app_kit::{
     NSColor, NSColorSpace, NSEvent, NSFont, NSFontManager, NSFontTraitMask, NSScreen, NSView, NSWindowCollectionBehavior,
     NSWorkspace,
 };
+use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_core_graphics::{
+    CGGetActiveDisplayList,
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGWindowLevelForKey,
     CGWindowLevelKey,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 
 /// Behind the desktop icons, on every Space, out of Cmd-` cycling, click-through.
 pub fn make_desktop_window(window: &Window) {
@@ -68,15 +71,44 @@ pub fn native_id(monitor: &MonitorHandle) -> u32 {
     monitor.native_id()
 }
 
-/// Stable key for a monitor across reorders and replugs.
-// shortcut: identical monitors without serial numbers share an id, add the port if that bites.
-pub fn display_id(native: u32) -> String {
-    format!(
-        "{:x}-{:x}-{:x}",
-        CGDisplayVendorNumber(native),
-        CGDisplayModelNumber(native),
-        CGDisplaySerialNumber(native)
-    )
+/// A connected display.
+#[derive(Clone, Debug)]
+pub struct Display {
+    /// CoreGraphics display number: changes across replugs.
+    pub native: u32,
+    /// Vendor, model and serial number: stable, but the same for identical monitors that
+    /// report no serial.
+    pub id: String,
+    /// macOS's id for it, which tells those apart.
+    pub uuid: String,
+}
+
+pub fn display(native: u32) -> Display {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        // In ColorSync; the objc2 crates don't bind it.
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> Option<NonNull<CFUUID>>;
+    }
+    // SAFETY: takes any display number and returns null or a new reference that we own.
+    let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(native).map(|p| CFRetained::from_raw(p)) };
+    Display {
+        native,
+        id: format!(
+            "{:x}-{:x}-{:x}",
+            CGDisplayVendorNumber(native),
+            CGDisplayModelNumber(native),
+            CGDisplaySerialNumber(native)
+        ),
+        uuid: uuid.and_then(|u| CFUUID::new_string(None, Some(&u))).map(|s| s.to_string()).unwrap_or_default(),
+    }
+}
+
+/// Every active display.
+pub fn displays() -> Vec<Display> {
+    let (mut ids, mut n) = ([0u32; 32], 0u32);
+    // SAFETY: `ids` has room for the 32 we ask for, and `n` receives how many were written.
+    unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
+    ids[..n as usize].iter().map(|&native| display(native)).collect()
 }
 
 fn ns_screen(native: u32) -> Option<Retained<NSScreen>> {
@@ -184,4 +216,19 @@ pub fn ui_font() -> Option<(Vec<u8>, u32)> {
     ["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"]
         .iter()
         .find_map(|p| std::fs::read(p).ok().map(|bytes| (bytes, 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_display_gets_its_own_uuid() {
+        let mut uuids: Vec<String> = displays().into_iter().map(|d| d.uuid).collect();
+        assert!(uuids.iter().all(|u| u.len() == 36), "{uuids:?}");
+        let n = uuids.len();
+        uuids.sort();
+        uuids.dedup();
+        assert_eq!(uuids.len(), n);
+    }
 }

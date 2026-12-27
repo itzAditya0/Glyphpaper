@@ -82,6 +82,8 @@ pub struct Player {
     /// A video's look over its whole length, arriving from a background read.
     scan: Option<Scan>,
     path: PathBuf,
+    /// The same video decoding at another size (`asked`), taken over once its first frame is in.
+    refit: Option<(Receiver<Frame>, u32)>,
 }
 
 /// A video's frames are read this small for its look...
@@ -131,33 +133,43 @@ fn scan(path: &Path) -> Scan {
 }
 
 impl Player {
-    /// Opens `path`, decoding at most `max_side` px on the longest side.
-    pub fn open(path: &Path, max_side: u32) -> Result<Self, String> {
-        Self::open_with(path, max_side, true)
-    }
-
     /// Decode a video at `side` px on its longest side (what the screen's cells need, up to
     /// the usual cap) when that's well off what it decodes now: fewer pixels to copy and
-    /// upload every frame, or enough again after the font got smaller. Restarts the video;
-    /// keeps its look (and the scan for it).
+    /// upload every frame, or enough again after the font got smaller. Never waits: the video
+    /// plays on as it is until the resized one is ready, then restarts.
     pub fn fit_video(&mut self, side: u32) {
         let Source::Video { shown, asked, .. } = &self.source else { return };
         let side = side.clamp(64, VIDEO_SIDE);
         if !worth_refit(shown.width.max(shown.height), *asked, side) {
-            return;
+            self.refit = None;
+        } else if self.refit.as_ref().is_none_or(|(_, asked)| worth_refit(*asked, *asked, side)) {
+            self.refit = Some((platform::spawn_video(&self.path, side), side));
         }
-        let paused = self.clock.since.is_none();
-        if let Ok(fitted) = Self::open_with(&self.path.clone(), side, false) {
-            let (look, scan) = (self.look, self.scan.take());
-            *self = Self { look, scan, ..fitted };
-            // Covered desktop: the restarted video stays paused until it's shown again.
-            if paused {
-                self.pause();
+    }
+
+    /// Switch to the resized video if its first frame is in. Returns whether it did.
+    fn take_refit(&mut self) -> bool {
+        let Some((rx, _)) = &self.refit else { return false };
+        match rx.try_recv() {
+            Ok(shown) => {
+                let (rx, asked) = self.refit.take().unwrap();
+                self.source = Source::Video { rx, shown, next: None, asked };
+                // A paused clock (covered desktop) stays paused.
+                self.clock.rebase(0.0);
+                self.fresh = true;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            // It couldn't be decoded again: keep what plays.
+            Err(TryRecvError::Disconnected) => {
+                self.refit = None;
+                false
             }
         }
     }
 
-    fn open_with(path: &Path, max_side: u32, scan_video: bool) -> Result<Self, String> {
+    /// Opens `path`, decoding at most `max_side` px on the longest side.
+    pub fn open(path: &Path, max_side: u32) -> Result<Self, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if !is_supported(path) {
             return Err(format!("unsupported file type: {name}"));
@@ -189,9 +201,9 @@ impl Player {
                 let looks: Vec<Look> = frames.iter().step_by(step).map(look::analyze).collect();
                 (look::combine(&looks), None)
             }
-            Source::Video { shown, .. } => (look::analyze(shown), scan_video.then(|| scan(path))),
+            Source::Video { shown, .. } => (look::analyze(shown), Some(scan(path))),
         };
-        Ok(Self { source, clock, fresh: true, look, scan, path: path.to_owned() })
+        Ok(Self { source, clock, fresh: true, look, scan, path: path.to_owned(), refit: None })
     }
 
     /// The video's whole-length look, once, when its background read finishes.
@@ -213,6 +225,7 @@ impl Player {
 
     /// Advance to wall-clock time; returns a frame only when it differs from the last one returned.
     pub fn poll(&mut self) -> Option<&Frame> {
+        self.take_refit();
         let mut t = self.clock.now();
         let changed = match &mut self.source {
             Source::Still { .. } => false,
@@ -258,6 +271,9 @@ impl Player {
 
     /// When the next frame is due (None = nothing will change on its own).
     pub fn next_deadline(&mut self) -> Option<Instant> {
+        if self.take_refit() {
+            return Some(Instant::now());
+        }
         match &mut self.source {
             Source::Still { .. } => None,
             Source::Gif { frames, total, index } => {
@@ -349,7 +365,7 @@ mod tests {
     fn video_deadline_sees_decoded_frames_without_a_draw() {
         let (tx, rx) = std::sync::mpsc::sync_channel(3);
         let clock = Clock { base: Duration::ZERO, since: Some(Instant::now()) };
-        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None, asked: 1280 }, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() };
+        let mut player = Player { source: Source::Video { rx, shown: frame(0.0), next: None, asked: 1280 }, clock, fresh: false, look: Look::default(), scan: None, path: Default::default(), refit: None };
 
         // Nothing decoded yet: re-check soon rather than never.
         let soon = player.next_deadline().unwrap();
@@ -371,7 +387,7 @@ mod tests {
     fn video_player(clock: Clock) -> (std::sync::mpsc::SyncSender<Frame>, Player) {
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let source = Source::Video { rx, shown: frame(0.0), next: None, asked: 1280 };
-        (tx, Player { source, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() })
+        (tx, Player { source, clock, fresh: false, look: Look::default(), scan: None, path: Default::default(), refit: None })
     }
 
     #[test]
@@ -413,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn a_resized_video_takes_over_only_once_it_has_a_frame() {
+        let clock = Clock { base: Duration::from_secs(3), since: None }; // covered desktop
+        let (_old, mut player) = video_player(clock);
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        player.refit = Some((rx, 400));
+        player.poll();
+        assert!(player.refit.is_some(), "still waiting, still showing the old one");
+        assert!((player.clock.now() - 3.0).abs() < 1e-9);
+
+        tx.send(Frame { width: 400, ..frame(0.0) }).unwrap();
+        assert_eq!(player.poll().expect("the resized frame is new").width, 400);
+        assert!(player.refit.is_none() && player.clock.since.is_none(), "restarted, still paused");
+        assert_eq!(player.clock.now(), 0.0);
+
+        // The file can't be decoded again: the video goes on as it was.
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        player.refit = Some((rx, 800));
+        drop(tx);
+        player.poll();
+        assert!(player.refit.is_none() && player.current().width == 400);
+    }
+
+    #[test]
     fn a_video_is_scanned_once_however_often_it_is_opened() {
         let (a, b) = (Path::new("/nonexistent/glyphpaper-a.mp4"), Path::new("/nonexistent/glyphpaper-b.mp4"));
         assert!(Arc::ptr_eq(&scan(a), &scan(a)), "the second open joins the first scan");
@@ -424,7 +463,7 @@ mod tests {
         // Two 100 ms frames; the clock reads 150 ms.
         let clock = Clock { base: Duration::from_millis(150), since: Some(Instant::now()) };
         let source = Source::Gif { frames: vec![frame(0.1), frame(0.1)], total: 0.2, index: 0 };
-        let mut player = Player { source, clock, fresh: false, look: Look::default(), scan: None, path: Default::default() };
+        let mut player = Player { source, clock, fresh: false, look: Look::default(), scan: None, path: Default::default(), refit: None };
         // Frame 0 is still on screen but over: draw now.
         assert!(player.next_deadline().unwrap() <= Instant::now());
         // Frame 1 is on screen: next change at 200 ms, ~50 ms from now.

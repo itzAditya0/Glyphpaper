@@ -418,9 +418,6 @@ impl Ascii {
 
     /// Decode `player`'s video only as big as these cells need (after the media, the
     /// settings or the size changed).
-    // shortcut: a refit reopens the video on this thread and waits for its first frame
-    // (milliseconds normally, up to 10 s if the decoder stalls); move it to a background job if
-    // that ever shows.
     pub fn fit(&self, player: &mut Player) {
         let f = player.current();
         let side = self.side_needed([f.width, f.height], f.turns, &player.look);

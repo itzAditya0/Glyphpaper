@@ -100,6 +100,12 @@ fn install() -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// If Glyphpaper is the screen saver but from an older app, replace it with this app's.
+/// Reads both builds: run it off the main thread.
+pub fn update() -> Result<(), String> {
+    if state() == SaverState::Outdated { install().map(|_| ()) } else { Ok(()) }
+}
+
 /// Make Glyphpaper the screen saver, remembering the one it replaces (in `dir`).
 /// Blocks for a few seconds: run it off the main thread.
 pub fn turn_on(dir: &Path) -> Result<(), String> {

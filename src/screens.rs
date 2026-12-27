@@ -41,6 +41,7 @@ impl Screen {
     pub fn new(
         el: &ActiveEventLoop,
         gpu: &Gpu,
+        id: &str,
         monitor: &MonitorHandle,
         settings: &Settings,
         player: Player,
@@ -63,10 +64,9 @@ impl Screen {
         ascii.set_look(player.look);
         let mut player = player;
         ascii.fit(&mut player);
-        let native = platform::native_id(monitor);
         Ok(Self {
-            id: platform::display_id(native),
-            native,
+            id: id.to_owned(),
+            native: platform::native_id(monitor),
             window,
             surface,
             config,
