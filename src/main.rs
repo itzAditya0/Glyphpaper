@@ -459,6 +459,11 @@ impl App {
                         None => Ok(()),
                     }
                 }
+                Action::HideSettings(hidden) => {
+                    self.store.prefs.settings_hidden = hidden;
+                    self.store.save_prefs();
+                    Ok(())
+                }
                 Action::Login(on) => platform::set_login_item(on),
                 Action::Saver(on) if self.saver_job.is_none() => {
                     let dir = self.store.dir().to_owned();
@@ -469,6 +474,8 @@ impl App {
                     self.saver_job = Some(rx);
                     if let Some(p) = &mut self.panel {
                         p.saver_busy = true;
+                        // Show the choice now: macOS takes a few seconds to switch.
+                        p.saver = if on { install::SaverState::On } else { install::SaverState::Off };
                     }
                     Ok(())
                 }
@@ -580,7 +587,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let actions = self.panel.as_mut().unwrap().redraw(&self.gpu, &monitors, &self.store);
                 self.handle(el, actions);
             } else {
-                self.panel.as_mut().unwrap().on_event(&self.gpu, &event);
+                self.panel.as_mut().unwrap().on_event(&event);
             }
             return;
         }

@@ -2,6 +2,12 @@
 
 What changed for people using Glyphpaper. Full notes and downloads are on the [releases page](https://github.com/itzAditya0/Glyphpaper/releases).
 
+## 1.0.1 (2026-12-27)
+
+- Click **settings** in the panel to fold that section away. It stays that way until you open it again.
+- **saver** shows your choice as soon as you click. It used to keep the old one lit for the few seconds macOS takes to switch.
+- The panel no longer runs off the bottom of the screen when the wallpaper list is long: the settings scroll instead.
+
 ## 1.0.0 (2026-12-27)
 
 - Terminal commands: `glyphpaper set`, `add`, `next`, `pause`, `resume`, `stop` and `status`.

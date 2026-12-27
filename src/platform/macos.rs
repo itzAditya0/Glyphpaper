@@ -41,13 +41,28 @@ pub fn make_desktop_window(window: &Window) {
     ns_window.setHasShadow(false);
 }
 
+/// How tall `window` can get before it runs off its screen or under the Dock, in points.
+pub fn room_below(window: &Window) -> f32 {
+    let room = || {
+        let RawWindowHandle::AppKit(appkit) = window.window_handle().ok()?.as_raw() else { return None };
+        // SAFETY: as in `make_desktop_window`.
+        let view: &NSView = unsafe { appkit.ns_view.cast().as_ref() };
+        let ns_window = view.window()?;
+        let (frame, usable) = (ns_window.frame(), ns_window.screen()?.visibleFrame());
+        Some((frame.origin.y + frame.size.height - usable.origin.y) as f32)
+    };
+    room().unwrap_or(f32::INFINITY)
+}
+
 /// wgpu draws into a CAMetalLayer it adds under the window's view; AppKit then stacks the
 /// blur subview's layer over it. A higher zPosition keeps our drawing on top of the blur.
+/// Pinned to the top ("bottomLeft": the view is flipped), the drawing is cropped, not stretched,
+/// when the window changes height.
 pub fn raise_metal_layer(window: &Window) {
     let Ok(handle) = window.window_handle() else { return };
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
     // SAFETY: same view lifetime/thread guarantee as `make_desktop_window`; `layer`,
-    // `sublayers`, `isKindOfClass:` and `setZPosition:` have the declared signatures.
+    // `sublayers`, `isKindOfClass:`, `setZPosition:` and `setContentsGravity:` have the declared signatures.
     unsafe {
         let view: &NSView = appkit.ns_view.cast().as_ref();
         let Some(root) = view.layer() else { return };
@@ -56,6 +71,7 @@ pub fn raise_metal_layer(window: &Window) {
             let metal: bool = objc2::msg_send![&*layer, isKindOfClass: objc2::class!(CAMetalLayer)];
             if metal {
                 let _: () = objc2::msg_send![&*layer, setZPosition: 1.0f64];
+                let _: () = objc2::msg_send![&*layer, setContentsGravity: &*NSString::from_str("bottomLeft")];
             }
         }
     }
