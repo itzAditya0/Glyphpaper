@@ -262,7 +262,7 @@ impl Panel {
         }
         let raw = self.state.take_egui_input(&self.window);
         let ctx = self.ctx.clone();
-        let output = ctx.run_ui(raw, |ui| self.ui(ui, monitors, store, &mut actions));
+        let mut output = ctx.run_ui(raw, |ui| self.ui(ui, monitors, store, &mut actions));
         self.state.handle_platform_output(&self.window, output.platform_output);
 
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
@@ -301,6 +301,7 @@ impl Panel {
         for id in &output.textures_delta.free {
             self.renderer.free_texture(id);
         }
+        output.textures_delta.clear(); // egui's debug builds panic if this is dropped as if unapplied
         if std::mem::take(&mut self.close) {
             self.hide();
         }
@@ -850,7 +851,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 640.0));
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let (mut set, mut combo) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
-        let _ = ctx.run_ui(raw, |ui| {
+        let mut output = ctx.run_ui(raw, |ui| {
             egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| {
                 let name = "Screenshot 2026-12-14 at 10.23.45 PM (wallpaper final v2).png";
                 file_line(ui, Color32::WHITE, name, Some(name.into()), "not set yet");
@@ -868,6 +869,7 @@ mod tests {
                 });
             });
         });
+        output.textures_delta.clear();
         assert!(set.right() <= WIDTH - MARGIN + 0.5, "[ set ] at {set:?}");
         assert!(combo.right() <= WIDTH - MARGIN + 0.5, "font menu at {combo:?}");
     }
