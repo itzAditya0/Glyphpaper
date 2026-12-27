@@ -9,7 +9,9 @@ Key facts:
 - Price and license: free, GPL-3.0. No account, no network access, no tracking.
 - Inputs: photos (jpg, png, heic, webp, tiff, bmp), animated GIFs, videos (mp4, mov, m4v; muted and looping).
 - Where it is: a menu-bar icon shaped like **@**. It has no Dock icon and no window until you click the @.
-- What it does: draws the picture in characters of any installed monospace font, coloured by the picture; one wallpaper (or a rotating list) per display; Decode and Terminal-print transitions; optional CRT glow; sets a still ASCII frame as the real wallpaper so the lock screen and Mission Control match; **[ stop ]** restores the original wallpaper.
+- What it does: draws the picture in characters of any installed monospace font, coloured by the picture or in one colour (green phosphor, amber, white, macOS accent); one wallpaper (or a rotating list) per display; Decode and Terminal-print transitions; optional CRT glow; sets a still ASCII frame as the real wallpaper so the lock screen and Mission Control match; **[ stop ]** restores the original wallpaper.
+- Terminal: `glyphpaper set <file>`, `add`, `next`, `pause`, `resume`, `stop`, `status`, with `--display <n>` for one display.
+- Menu: right-click **@** to pause, show the next wallpaper, pause on battery, or quit.
 - Performance: video is decoded only as large as the glyph grid needs, playback pauses while the desktop is covered, and a still picture uses no GPU once its transition ends.
 - Not notarized by Apple: the Homebrew cask clears the quarantine flag; a zip downloaded by hand must be allowed in System Settings → Privacy & Security.
 - Similar to: animated / live wallpaper apps for Mac and Wallpaper Engine-style apps, but focused on ASCII art; and to ASCII-art converters, but live on the desktop instead of producing a file.
@@ -18,7 +20,8 @@ Key facts:
 
 - [README](https://github.com/itzAditya0/Glyphpaper/blob/main/README.md): install, features, every panel control, how the renderer works, known limits, uninstall
 - [FAQ](https://github.com/itzAditya0/Glyphpaper/blob/main/docs/FAQ.md): common questions and answers, including troubleshooting
-- [Releases](https://github.com/itzAditya0/Glyphpaper/releases): changelog and the universal `Glyphpaper-<version>.zip`
+- [Changelog](https://github.com/itzAditya0/Glyphpaper/blob/main/CHANGELOG.md): what changed in each version
+- [Releases](https://github.com/itzAditya0/Glyphpaper/releases): release notes and the universal `Glyphpaper-<version>.zip`
 - [Homebrew cask](https://github.com/itzAditya0/homebrew-tap/blob/main/Casks/glyphpaper.rb): `itzAditya0/tap/glyphpaper`
 
 ## Source

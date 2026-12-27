@@ -1,0 +1,11 @@
+name: An idea
+description: Suggest something for Glyphpaper
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to do?
+      description: What you're after matters more than how it should work.
+    validations:
+      required: true

@@ -1,19 +1,23 @@
 //! Glyphpaper: photos, videos and GIFs as live ASCII wallpapers.
 #![deny(unsafe_code)]
 
+mod control;
 mod install;
 mod panel;
 mod screens;
 
 use glyphpaper::{atlas, gpu, look, media, platform, store};
 
+use control::{Call, Pause, Request, Verb};
 use egui_winit::winit;
 use panel::{Action, MonitorInfo, Panel};
 use screens::Screen;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use store::{Item, Store};
+use store::{Color, Item, Store};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
@@ -25,6 +29,8 @@ const MONITOR_POLL: Duration = Duration::from_secs(2);
 
 enum UserEvent {
     Tray(TrayIconEvent),
+    Menu(MenuEvent),
+    Command(Call),
 }
 
 struct App {
@@ -33,12 +39,55 @@ struct App {
     screens: Vec<Screen>,
     panel: Option<Panel>,
     tray: Option<tray_icon::TrayIcon>,
+    menu: TrayMenu,
+    pause: Pause,
+    accent: [u8; 3],
     next_poll: Instant,
     /// A screen saver change running on its own thread (it restarts WallpaperAgent).
     saver_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
+/// The menu a right click on @ opens; its items change with what they'd do.
+struct TrayMenu {
+    pause: MenuItem,
+    next: MenuItem,
+    battery: CheckMenuItem,
+    /// Paused, and whether there's a next wallpaper, as the items say now.
+    says: (bool, bool),
+}
+
+impl TrayMenu {
+    fn new(pause_on_battery: bool) -> Self {
+        Self {
+            pause: MenuItem::with_id("pause", "Pause", true, None),
+            next: MenuItem::with_id("next", "Next Wallpaper", false, None),
+            battery: CheckMenuItem::with_id("battery", "Pause on Battery", true, pause_on_battery, None),
+            says: (false, false),
+        }
+    }
+
+    fn say(&mut self, paused: bool, next: bool) {
+        if self.says != (paused, next) {
+            self.says = (paused, next);
+            self.pause.set_text(if paused { "Resume" } else { "Pause" });
+            self.next.set_enabled(next);
+        }
+    }
+
+    fn build(&self) -> Result<Menu, tray_icon::menu::Error> {
+        let menu = Menu::new();
+        let quit = MenuItem::with_id("quit", "Quit Glyphpaper", true, None);
+        let line = PredefinedMenuItem::separator();
+        menu.append_items(&[&self.pause, &self.next, &self.battery, &line, &quit])?;
+        Ok(menu)
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        std::process::exit(control::run(&args));
+    }
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -50,9 +99,21 @@ fn main() {
     TrayIconEvent::set_event_handler(Some(move |e| {
         let _ = proxy.send_event(UserEvent::Tray(e));
     }));
+    let proxy = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e| {
+        let _ = proxy.send_event(UserEvent::Menu(e));
+    })));
+    let store = Store::load(Store::default_dir());
+    let proxy = event_loop.create_proxy();
+    if let Err(e) = control::listen(store.dir(), move |call| drop(proxy.send_event(UserEvent::Command(call)))) {
+        eprintln!("glyphpaper: no Terminal commands: {e}");
+    }
     let mut app = App {
         gpu: gpu::Gpu::new(),
-        store: Store::load(Store::default_dir()),
+        menu: TrayMenu::new(store.prefs.pause_on_battery),
+        store,
+        pause: Pause::default(),
+        accent: platform::accent_color(),
         screens: vec![],
         panel: None,
         tray: None,
@@ -108,26 +169,25 @@ impl App {
     }
 
     /// Copy the user's files in and add them to the screen's list; returns their indices.
-    /// Files that can't be used are reported, the rest still get added.
-    fn import(&mut self, id: &str, paths: &[PathBuf]) -> Vec<usize> {
-        let mut added = vec![];
-        for path in paths {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    /// If some can't be used, also the last one's reason; the rest still get added.
+    fn import(&mut self, id: &str, files: &[Item]) -> (Vec<usize>, Result<(), String>) {
+        let (mut added, mut result) = (vec![], Ok(()));
+        for Item { path, name } in files {
             if !media::is_supported(path) {
-                self.report(format!("can't use {name}: pick a photo, video or gif"));
+                result = Err(format!("can't use {name}: pick a photo, video or gif"));
                 continue;
             }
             match self.store.import_media(id, path) {
                 Ok(copy) => {
                     let entry = self.store.entry(id);
-                    entry.playlist.push(Item { path: copy, name });
+                    entry.playlist.push(Item { path: copy, name: name.clone() });
                     added.push(entry.playlist.len() - 1);
                 }
-                Err(e) => self.report(e),
+                Err(e) => result = Err(e),
             }
         }
         self.store.save();
-        added
+        (added, result)
     }
 
     /// Show playlist item `index` on screen `id`, transitioning from what's there now.
@@ -178,17 +238,100 @@ impl App {
     }
 
     /// Add files and show the first; one that won't open is dropped from the list again.
-    fn set(&mut self, el: &ActiveEventLoop, id: &str, paths: &[PathBuf], show: bool) -> Result<(), String> {
-        let added = self.import(id, paths);
-        let Some(&first) = added.first() else { return Ok(()) };
-        if !show {
-            return Ok(());
+    fn set(&mut self, el: &ActiveEventLoop, id: &str, files: &[Item], show: bool) -> Result<(), String> {
+        let (added, result) = self.import(id, files);
+        if let Some(&first) = added.first().filter(|_| show) {
+            self.show(el, id, first).inspect_err(|_| {
+                let item = self.store.entry(id).playlist.remove(first);
+                self.store.remove_owned(Some(&item.path));
+                self.store.save();
+            })?;
         }
-        self.show(el, id, first).inspect_err(|_| {
-            let item = self.store.entry(id).playlist.remove(first);
-            self.store.remove_owned(Some(&item.path));
-            self.store.save();
+        result
+    }
+
+    /// The list index "next" would show on screen `id`; one that's stopped comes back.
+    fn next_index(&self, id: &str) -> Option<usize> {
+        let entry = self.store.screens.get(id)?;
+        let live = self.screens.iter().any(|s| s.id == id);
+        entry.next(random()).or((!live && !entry.playlist.is_empty()).then_some(0))
+    }
+
+    /// Show the next wallpaper on each of these screens that has one.
+    fn next(&mut self, el: &ActiveEventLoop, ids: &[String]) -> Result<(), String> {
+        let next: Vec<_> = ids.iter().filter_map(|id| Some((id, self.next_index(id)?))).collect();
+        if next.is_empty() {
+            return Err("no other wallpaper in the list: add one first".into());
+        }
+        next.into_iter().try_for_each(|(id, i)| self.show(el, id, i))
+    }
+
+    /// Do what a `glyphpaper` command asks; returns what it prints.
+    fn command(&mut self, el: &ActiveEventLoop, Request { verb, display, files }: Request) -> Result<String, String> {
+        let monitors = self.monitor_infos(el);
+        let ids: Vec<String> = match display {
+            Some(n) => vec![monitors.get(n - 1).ok_or(format!("no display {n}: see `glyphpaper status`"))?.id.clone()],
+            None => monitors.iter().map(|m| m.id.clone()).collect(),
+        };
+        let names = || files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+        Ok(match verb {
+            Verb::Set => {
+                ids.iter().try_for_each(|id| self.set(el, id, &files, true))?;
+                format!("set {}", names())
+            }
+            Verb::Add => {
+                ids.iter().try_for_each(|id| self.set(el, id, &files, false))?;
+                format!("added {}", names())
+            }
+            Verb::Next => {
+                self.next(el, &ids)?;
+                let shown = ids.iter().filter_map(|id| self.showing(id)).collect::<Vec<_>>();
+                format!("showing {}", shown.join(", "))
+            }
+            Verb::Pause | Verb::Resume => {
+                self.pause.set(verb == Verb::Pause);
+                if verb == Verb::Pause { "paused" } else { "playing" }.into()
+            }
+            Verb::Stop => {
+                ids.iter().filter(|id| self.showing(id).is_some()).cloned().collect::<Vec<_>>().iter().try_for_each(|id| self.stop(id))?;
+                "stopped".into()
+            }
+            Verb::Status => {
+                let mut lines: Vec<String> = monitors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| format!("{}  {}  {}", i + 1, m.name, self.showing(&m.id).unwrap_or("(not set)")))
+                    .collect();
+                if self.pause.held() {
+                    lines.push("paused".into());
+                }
+                lines.join("\n")
+            }
         })
+    }
+
+    /// The name of the wallpaper that's live on screen `id`.
+    fn showing(&self, id: &str) -> Option<&str> {
+        self.screens.iter().find(|s| s.id == id)?;
+        let entry = self.store.screens.get(id)?;
+        Some(&entry.playlist[entry.current()?].name)
+    }
+
+    /// Follow the power source and the system's accent color.
+    fn follow_system(&mut self) {
+        self.pause.power(self.store.prefs.pause_on_battery && platform::on_battery());
+        let accent = platform::accent_color();
+        if accent != self.accent {
+            self.accent = accent;
+            for i in 0..self.screens.len() {
+                let settings = self.store.settings(&self.screens[i].id);
+                if settings.color == Color::Accent
+                    && let Err(e) = self.screens[i].apply_settings(&self.gpu, &settings)
+                {
+                    self.report(e);
+                }
+            }
+        }
     }
 
     /// Take a wallpaper off the list; if it's on screen, move to another (or stop).
@@ -218,14 +361,16 @@ impl App {
     /// Screens whose next wallpaper is due, and when the next one after that will be.
     fn rotation(&self) -> (Vec<(String, usize)>, Option<Instant>) {
         let now = store::unix_now();
-        let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
         let mut due = vec![];
         let mut wake: Option<Instant> = None;
+        if self.pause.held() {
+            return (due, wake);
+        }
         for screen in &self.screens {
             let Some(entry) = self.store.screens.get(&screen.id) else { continue };
             let Some(at) = entry.rotate_due() else { continue };
             if at <= now {
-                due.extend(entry.next(random).map(|i| (screen.id.clone(), i)));
+                due.extend(entry.next(random()).map(|i| (screen.id.clone(), i)));
             } else {
                 let t = Instant::now() + Duration::from_secs(at - now);
                 wake = Some(wake.map_or(t, |w| w.min(t)));
@@ -284,14 +429,14 @@ impl App {
     fn handle(&mut self, el: &ActiveEventLoop, actions: Vec<Action>) {
         for action in actions {
             let result = match action {
-                Action::Set { id, path } => self.set(el, &id, &[path], true).map(|_| {
+                Action::Set { id, path } => self.set(el, &id, &items([path]), true).map(|_| {
                     if let Some(p) = &mut self.panel {
                         p.pending.remove(&id);
                     }
                 }),
                 Action::Add { id, paths } => {
                     let live = self.screens.iter().any(|s| s.id == id);
-                    self.set(el, &id, &paths, !live)
+                    self.set(el, &id, &items(paths), !live)
                 }
                 Action::Pick { id, index } => self.show(el, &id, index),
                 Action::Remove { id, index } => self.remove(el, &id, index),
@@ -340,6 +485,16 @@ impl App {
     }
 }
 
+fn random() -> u64 {
+    std::collections::hash_map::RandomState::new().hash_one(Instant::now())
+}
+
+/// The user's files under their own names.
+fn items(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Item> {
+    let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    paths.into_iter().map(|p| Item { name: name(&p), path: p }).collect()
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
         if cause != StartCause::Init {
@@ -351,12 +506,18 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(icon) = icon {
             tray = tray.with_icon_templated(icon);
         }
+        // Left click opens the panel, right click this.
+        match self.menu.build() {
+            Ok(menu) => tray = tray.with_menu(Box::new(menu)).with_menu_on_left_click(false),
+            Err(e) => eprintln!("glyphpaper: menu: {e}"),
+        }
         self.tray = tray.build().inspect_err(|e| eprintln!("glyphpaper: tray icon: {e}")).ok();
         self.panel = Panel::new(el, &self.gpu).inspect_err(|e| eprintln!("glyphpaper: panel: {e}")).ok();
         if let Some(told) = self.store.keep_damaged() {
             self.report(told);
         }
         self.sync_screens(el);
+        self.follow_system();
         self.next_poll = Instant::now() + MONITOR_POLL;
         // The app was updated: bring the screen saver along, if it's in use.
         let (tx, rx) = std::sync::mpsc::channel();
@@ -377,18 +538,38 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
-    fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::Tray(TrayIconEvent::Click {
-            rect,
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        }) = event
-        else {
-            return;
-        };
-        if let Some(p) = &mut self.panel {
-            p.toggle(Some(rect));
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Tray(TrayIconEvent::Click {
+                rect,
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }) => {
+                if let Some(p) = &mut self.panel {
+                    p.toggle(Some(rect));
+                }
+            }
+            UserEvent::Tray(_) => {}
+            UserEvent::Menu(e) => match e.id().as_ref() {
+                "pause" => self.pause.set(!self.pause.held()),
+                "next" => {
+                    let ids: Vec<String> = self.screens.iter().map(|s| s.id.clone()).collect();
+                    if let Err(e) = self.next(el, &ids) {
+                        self.report(e);
+                    }
+                }
+                "battery" => {
+                    self.store.prefs.pause_on_battery = self.menu.battery.is_checked();
+                    self.store.save_prefs();
+                    self.follow_system();
+                }
+                "quit" => el.exit(),
+                _ => {}
+            },
+            UserEvent::Command((request, reply)) => {
+                let _ = reply.send(self.command(el, request));
+            }
         }
     }
 
@@ -416,6 +597,7 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         if now >= self.next_poll {
             self.sync_screens(el);
+            self.follow_system();
             self.next_poll = now + MONITOR_POLL;
         }
         if let Some(done) = self.saver_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -429,6 +611,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.report(e);
             }
         }
+        let held = self.pause.held();
+        for screen in &mut self.screens {
+            screen.set_paused(held);
+        }
+        if let Some(p) = &mut self.panel {
+            p.paused = held;
+        }
+        self.menu.say(held, self.screens.iter().any(|s| self.next_index(&s.id).is_some()));
         let (due, next_rotation) = self.rotation();
         for (id, index) in due {
             if let Err(e) = self.show(el, &id, index) {

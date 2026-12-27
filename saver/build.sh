@@ -21,7 +21,7 @@ swiftc -swift-version 5 -O -wmo \
   -framework CoreAudio -framework CoreVideo -framework ImageIO -framework CoreImage \
   -framework CoreText -framework CoreGraphics -framework CoreData -framework CloudKit \
   -framework UniformTypeIdentifiers -framework ApplicationServices -framework Carbon \
-  -framework ServiceManagement -framework Security -framework Foundation -framework CoreFoundation \
+  -framework ServiceManagement -framework Security -framework Foundation -framework CoreFoundation -framework IOKit \
   -lobjc -liconv -lc -lm \
   -o "$OUT/Contents/MacOS/Glyphpaper"
 cp saver/thumbnail.png saver/thumbnail@2x.png "$OUT/Contents/Resources/"

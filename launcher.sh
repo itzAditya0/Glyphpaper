@@ -1,16 +1,14 @@
 #!/bin/sh
 # Shipped inside the app as Contents/Resources/glyphpaper (Homebrew links it onto PATH).
+# The app this script lives in; by bundle ID LaunchServices may pick another copy.
+self=$(readlink -f "$0")
+app=${self%/Contents/Resources/glyphpaper}
+# Commands (`glyphpaper set cat.gif`) are handled by the app's own binary: src/control.rs.
 if [ $# -gt 0 ]; then
-  echo "glyphpaper takes no arguments: it starts Glyphpaper" >&2
-  exit 2
+  exec "$app/Contents/MacOS/Glyphpaper" "$@"
 fi
 if pgrep -xqU "$(id -u)" Glyphpaper; then
-  echo "Glyphpaper is already running: click @ in the menu bar."
+  echo "Glyphpaper is already running: click @ in the menu bar, or see glyphpaper --help."
   exit 0
 fi
-# Open the app this script lives in; by bundle ID LaunchServices may pick another copy.
-self=$(readlink -f "$0")
-case "$self" in
-  */Contents/Resources/glyphpaper) exec open "${self%/Contents/Resources/glyphpaper}" ;;
-  *) exec open -b dev.glyphpaper.app ;;
-esac
+exec open "$app"

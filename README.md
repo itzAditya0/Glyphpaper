@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
+  <a href="#from-the-terminal"><b>Terminal</b></a> ·
   <a href="#what-it-does"><b>What it does</b></a> ·
   <a href="#controls"><b>Controls</b></a> ·
   <a href="#how-it-works"><b>How it works</b></a> ·
@@ -58,6 +59,23 @@ You need:
 > [!TIP]
 > **Look up.** Glyphpaper lives in your menu bar as **@**. It has no window and no Dock icon. Click the @, pick a file, press **[ set ]**.
 
+## From the Terminal
+
+```sh
+glyphpaper set cat.gif       # show it now, starting the app if needed
+glyphpaper add *.jpg         # more for the list
+glyphpaper next              # the next one in the list
+glyphpaper pause             # hold still; `resume` plays again
+glyphpaper stop              # your original wallpaper back
+glyphpaper status            # your displays and what they show
+```
+
+These act on every display. Add `--display 2` to `set`, `add`, `next` or `stop` for just one, numbered as in `status`. See `glyphpaper --help`.
+
+<p align="center">
+  <img src="docs/themes.gif" alt="glyphpaper set typed out three times, printing a wallpaper in green, then amber, then the picture's own colors" width="80%">
+</p>
+
 ## What it does
 
 <table>
@@ -97,6 +115,8 @@ The screen is cut into character cells. Each cell's average brightness picks a g
 - **Several wallpapers, changing on their own.** Keep a list per display and change every 5 minutes to every day, or any number of minutes, in order or shuffled.
 - **Costs almost nothing.** Video is decoded only as large as the glyph grid needs (the hardware decoder does the shrinking), the CRT glow is lit at half resolution, playback pauses while the desktop is covered, and a still photo uses no GPU once its transition ends.
 - **Screen saver too.** One switch makes your wallpapers the macOS screen saver, each display showing its own, and turning it off puts your old screen saver back. Apple silicon Macs only, for now.
+- **Color themes.** Glyphs take the picture's own colors, or all one: green phosphor, amber, white, or your macOS accent color.
+- **Pause anytime.** Right-click **@** to pause, or to pause by itself on battery.
 - **Lock screen matches.** It also sets a still ASCII frame as your real wallpaper, for the lock screen and Mission Control.
 - **Undo anytime.** **[ stop ]** puts your original wallpaper back, even if you've moved that file since.
 - **Launch at login** restores everything when you sign in.
@@ -124,8 +144,11 @@ Every file you set joins that display's **wallpapers** list. **+ add** (or dropp
 | **shape** | **auto** keeps the subject whole: the whole picture if it fits, else crops empty background, else bars in the picture's background color. **fill** covers the screen, cropping around the subject. **fit** shows the whole picture. | auto / fill / fit |
 | **tone** | **auto** sets black and white points, midtones and local contrast from the picture, with a faint tint behind dense glyphs. **manual** leaves the picture as it is. | auto / manual |
 | **saver** | **on** makes Glyphpaper the macOS screen saver (installed for you; Apple silicon only, for now); **off** puts back the one you had | off / on |
+| **color** | **from the picture**, or every glyph in one color: green phosphor, amber, white or your macOS accent color | |
 | **glow** | **crt** makes glyphs glow like a phosphor screen, with faint scanlines and darker corners | off / crt |
 | **launch at login** | Restores your wallpapers at login (when running `Glyphpaper.app`) | on / off |
+
+Right-click **@** for a short menu: **Pause** / **Resume** holds the picture (and timed changes) on every display, **Next Wallpaper** moves on, **Pause on Battery** pauses whenever the Mac is unplugged and resumes when it's plugged in, and **Quit Glyphpaper**.
 
 Once a wallpaper is live, changing its settings updates it straight away, without a transition. **[ stop ]** brings your original wallpaper back. Esc, ×, or a click anywhere else closes the panel. **quit** exits the app: your desktop keeps the still frame, and the animation comes back the next time Glyphpaper starts.
 
@@ -169,6 +192,7 @@ The transitions run in the same fragment shader. Settings, copies of your files,
 | `src/panel.rs` | the menu-bar panel ([egui](https://github.com/emilk/egui)) |
 | `src/store.rs` | settings, wallpaper lists and the app's own files |
 | `src/saver.rs`, `saver/` | the screen saver: a C API over the renderer, and the Swift `ScreenSaverView` that drives it |
+| `src/control.rs` | the `glyphpaper` Terminal command, and pausing |
 | `src/install.rs` | installs the saver and switches macOS's screen saver to it and back |
 | `src/platform/` | all macOS-specific code |
 
@@ -210,6 +234,10 @@ cargo run                    # run without bundling (launch at login is unavaila
 ## FAQ
 
 Where the app went after installing, video and GIF wallpapers, multiple monitors, battery use, how it compares to other live-wallpaper apps and more: see [docs/FAQ.md](docs/FAQ.md).
+
+## Contributing
+
+Bug reports and ideas are welcome: [open an issue](https://github.com/itzAditya0/Glyphpaper/issues/new/choose). To change the code, see [CONTRIBUTING.md](CONTRIBUTING.md). What changed in each version is in the [changelog](CHANGELOG.md).
 
 ## Credits
 

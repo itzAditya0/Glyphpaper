@@ -22,6 +22,7 @@ struct Uniforms {
     detail: f32,           // local contrast
     pad: vec4<f32>,        // bar color
     feather: vec4<f32>,    // fade at the picture's left, top, right, bottom edges (source uv)
+    ink: vec4<f32>,        // one color for every glyph (rgb), if a is 1
     fill: f32,             // tint behind glyphs, share of their color at full density
 };
 
@@ -113,7 +114,8 @@ fn tone(@builtin(global_invocation_id) id: vec3<u32>) {
     d = clamp(d, 0.0, 1.0) * step(0.004, leveled(raw.a));
     // Full-strength hue: glyph density already carries the brightness.
     let color = min(raw.rgb / max(max(raw.r, max(raw.g, raw.b)), 0.06), vec3<f32>(1.0));
-    textureStore(toned_out, here, vec4<f32>(color, d));
+    // One color has no hue to tell shapes apart, so it also dims with the picture.
+    textureStore(toned_out, here, vec4<f32>(mix(color, u.ink.rgb * (0.1 + 0.9 * d * d), u.ink.a), d));
 }
 
 // ---------- ASCII pass ----------
@@ -198,7 +200,7 @@ fn shown(cell: vec2<u32>) -> Shown {
             } else {
                 let typed = u32(clamp((t - 0.15) / 0.2, 0.0, 1.0) * f32(u.prompt_len));
                 let printed = floor(clamp((t - 0.35) / 0.65, 0.0, 1.0) * (u.grid.y - 1.0));
-                color = vec3<f32>(1.0);
+                color = mix(vec3<f32>(1.0), u.ink.rgb, u.ink.a);
                 // The prompt line and the rows not printed yet stay plain black: no tint.
                 if (cell.y == 0u || row - 1.0 >= printed) {
                     density = 0.0;

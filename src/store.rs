@@ -8,6 +8,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// What color the glyphs are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Color {
+    /// Each glyph takes the color of the picture under it.
+    #[default]
+    Picture,
+    Green,
+    Amber,
+    White,
+    /// The accent color in System Settings.
+    Accent,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -23,6 +37,14 @@ pub struct Settings {
     pub auto: bool,
     /// CRT look: glyphs glow, with faint scanlines and darker corners.
     pub crt: bool,
+    pub color: Color,
+}
+
+/// Settings for the whole app, in prefs.json.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub pause_on_battery: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +58,7 @@ impl Default for Settings {
             shape: Shape::Auto,
             auto: true,
             crt: false,
+            color: Color::Picture,
         }
     }
 }
@@ -76,6 +99,7 @@ pub struct Entry {
 pub struct Store {
     dir: PathBuf,
     pub screens: BTreeMap<String, Entry>,
+    pub prefs: Prefs,
     /// config.json was there but couldn't be used.
     damaged: bool,
 }
@@ -163,7 +187,8 @@ impl Store {
                 e.playlist.push(Item { path: media, name: format!("earlier wallpaper.{ext}") });
             }
         }
-        Self { dir, screens, damaged }
+        let prefs = fs::read(dir.join("prefs.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { dir, screens, prefs, damaged }
     }
 
     /// Move a config we couldn't use out of the way, so the next save doesn't replace it.
@@ -218,13 +243,21 @@ impl Store {
     }
 
     pub fn save(&self) {
-        let tmp = self.dir.join("config.json.tmp");
+        self.write("config.json", &self.screens);
+    }
+
+    pub fn save_prefs(&self) {
+        self.write("prefs.json", &self.prefs);
+    }
+
+    fn write(&self, name: &str, value: &impl Serialize) {
+        let tmp = self.dir.join(format!("{name}.tmp"));
         let result = fs::create_dir_all(&self.dir)
-            .and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(&self.screens).unwrap()))
-            // rename is atomic, so a crash mid-write never leaves half a config.
-            .and_then(|_| fs::rename(&tmp, self.dir.join("config.json")));
+            .and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(value).unwrap()))
+            // rename is atomic, so a crash mid-write never leaves half a file.
+            .and_then(|_| fs::rename(&tmp, self.dir.join(name)));
         if let Err(e) = result {
-            eprintln!("glyphpaper: couldn't save config: {e}");
+            eprintln!("glyphpaper: couldn't save {name}: {e}");
         }
     }
 
@@ -332,11 +365,14 @@ mod tests {
         e.playlist = vec![Item { path: dir.join("media/abc.png"), name: "abc.png".into() }];
         (e.rotate_mins, e.shuffle, e.shown_at) = (30, true, 42);
         e.settings.shape = Shape::Fit;
+        e.settings.color = Color::Amber;
         e.original_wallpaper = Some("/System/Library/Desktop Pictures/x.heic".into());
         store.save();
+        store.prefs.pause_on_battery = true;
+        store.save_prefs();
 
         let loaded = Store::load(dir.clone());
-        assert_eq!(loaded.screens, store.screens);
+        assert_eq!((&loaded.screens, &loaded.prefs), (&store.screens, &store.prefs));
         assert!(loaded.owns(&dir.join("still-x.png")));
         assert!(!loaded.owns(Path::new("/System/Library/Desktop Pictures/x.heic")));
 
