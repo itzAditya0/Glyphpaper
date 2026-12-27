@@ -721,12 +721,14 @@ mod tests {
             // Red to blue across, black at the bottom.
             let data = (0..64 * 64u32).flat_map(|i| if i / 64 > 40 { [0, 0, 0, 255] } else { [255 - i as u8 % 64 * 4, 0, i as u8 % 64 * 4, 255] }).collect();
             ascii.upload(&gpu, &Frame { width: 64, height: 64, bgra: false, turns: 0, data, time: 0.0 });
-            ascii.export(&gpu)
+            let out = ascii.export(&gpu);
+            // Compare densities, not dark pixels: GPUs may round those either way.
+            let density: Vec<u8> = gpu.read(&ascii.cells).chunks(4).map(|c| c[3]).collect();
+            (out, density)
         };
-        let (picture, amber) = (render(Color::Picture), render(Color::Amber));
-        let lit = |out: &[u8]| out.chunks(4).map(|p| p[..3].iter().any(|&c| c > 0)).collect::<Vec<_>>();
-        assert!(lit(&amber).iter().filter(|l| **l).count() > 1000);
-        assert_eq!(lit(&picture), lit(&amber), "same glyphs");
+        let ((picture, glyphs), (amber, amber_glyphs)) = (render(Color::Picture), render(Color::Amber));
+        assert_eq!(glyphs, amber_glyphs, "same glyphs");
+        assert!(amber.chunks(4).filter(|p| p[0] > 100).count() > 1000);
         assert!(amber.chunks(4).all(|p| p[2] == 0 && p[0] >= p[1]), "all amber");
         assert!(picture.chunks(4).any(|p| p[2] > 100), "the picture's own blue");
     }
