@@ -5,7 +5,7 @@ use crate::install::{self, SaverState};
 use crate::look::Shape;
 use crate::media::{self, Player};
 use crate::platform;
-use crate::store::{Settings, Store};
+use crate::store::{Color, Settings, Store};
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, RichText, Sense, Stroke, TextStyle, TextWrapMode, vec2};
 use egui_wgpu::wgpu;
 use egui_winit::winit::dpi::{LogicalSize, PhysicalPosition};
@@ -87,6 +87,8 @@ pub struct Panel {
     closing: bool,
     /// Logical height the content wants; the window follows it.
     content_h: f32,
+    /// Playback is held (from the menu, the command or on battery).
+    pub paused: bool,
     /// Files dropped since the last frame: one previews, several go straight to the list.
     dropped: Vec<PathBuf>,
     /// Show the minutes field even when the interval matches a preset.
@@ -150,6 +152,7 @@ impl Panel {
             close: false,
             closing: false,
             content_h: 0.0,
+            paused: false,
             dropped: vec![],
             custom_rotation: false,
         })
@@ -477,7 +480,7 @@ impl Panel {
                 (None, Some(p)) if live => {
                     let entry = store.screens.get(&m.id);
                     let item = entry.and_then(|e| e.playlist.iter().find(|i| &i.path == p));
-                    (item.map_or_else(|| file_name(p), |i| i.name.clone()), "live")
+                    (item.map_or_else(|| file_name(p), |i| i.name.clone()), if self.paused { "paused" } else { "live" })
                 }
                 _ => ("no file".to_owned(), ""),
             };
@@ -590,6 +593,14 @@ impl Panel {
                     s.auto = false;
                 }
             });
+            row(ui, "color", |ui| {
+                let name = |c| COLORS.iter().find(|x| x.0 == c).map_or("", |x| x.1);
+                egui::ComboBox::from_id_salt("color").selected_text(name(s.color)).width(ui.available_width()).show_ui(ui, |ui| {
+                    for &(color, name) in COLORS {
+                        ui.selectable_value(&mut s.color, color, name);
+                    }
+                });
+            });
             row(ui, "glow", |ui| {
                 if ui.add(egui::Button::selectable(!s.crt, "off")).clicked() {
                     s.crt = false;
@@ -669,6 +680,14 @@ const ROTATIONS: &[(u32, &str)] = &[
     (60, "every hour"),
     (360, "every 6 hours"),
     (1440, "every day"),
+];
+
+const COLORS: &[(Color, &str)] = &[
+    (Color::Picture, "from the picture"),
+    (Color::Green, "green phosphor"),
+    (Color::Amber, "amber"),
+    (Color::White, "white"),
+    (Color::Accent, "macOS accent color"),
 ];
 
 fn duration(secs: u64) -> String {

@@ -30,6 +30,7 @@ pub struct Screen {
     player: Player,
     running: Option<Running>,
     occluded: bool,
+    paused: bool,
     redraw: bool,
     /// After a failed acquire, wait until then instead of spinning.
     retry_at: Instant,
@@ -74,6 +75,7 @@ impl Screen {
             player,
             running: None,
             occluded: false,
+            paused: false,
             redraw: true,
             retry_at: Instant::now(),
             still_due: None,
@@ -108,6 +110,7 @@ impl Screen {
         self.ascii.snapshot_old(gpu);
         self.ascii.set_look(player.look);
         self.player = player;
+        self.play_or_pause();
         self.apply_settings(gpu, settings)?;
         self.begin_transition(gpu, label, settings.transition_secs);
         Ok(())
@@ -140,11 +143,21 @@ impl Screen {
 
     pub fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
-        if occluded {
+        self.play_or_pause();
+        self.redraw |= !occluded;
+    }
+
+    /// Hold the current frame. A transition still finishes.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.play_or_pause();
+    }
+
+    fn play_or_pause(&mut self) {
+        if self.occluded || self.paused {
             self.player.pause();
         } else {
             self.player.resume();
-            self.redraw = true;
         }
     }
 

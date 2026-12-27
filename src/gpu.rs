@@ -3,7 +3,8 @@
 use crate::atlas::{self, RAMP_LEN};
 use crate::look::{self, Look};
 use crate::media::{Frame, Player};
-use crate::store::Settings;
+use crate::platform;
+use crate::store::{Color, Settings};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use std::time::Instant;
@@ -256,9 +257,22 @@ struct Uniforms {
     pad: [f32; 4],
     /// Fade width at the picture's left, top, right and bottom edges (source uv).
     feather: [f32; 4],
+    /// One color for every glyph (rgb) if a is 1.
+    ink: [f32; 4],
     /// Tint behind each glyph, as a share of its color at full density.
     fill: f32,
     _align: [f32; 3],
+}
+
+fn ink(color: Color) -> [f32; 4] {
+    let [r, g, b] = match color {
+        Color::Picture => return [0.0; 4],
+        Color::Green => [60, 255, 110],
+        Color::Amber => [255, 176, 0],
+        Color::White => [255, 255, 255],
+        Color::Accent => platform::accent_color(),
+    };
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +285,8 @@ pub struct Transition {
 
 pub struct Ascii {
     settings: Settings,
+    /// `settings.color` as the shader takes it.
+    ink: [f32; 4],
     size: [u32; 2],
     scale: f32,
     cell: [u32; 2],
@@ -311,6 +327,7 @@ impl Ascii {
         };
         let mut me = Self {
             settings: settings.clone(),
+            ink: [0.0; 4],
             size,
             scale,
             cell: [1, 1],
@@ -367,6 +384,7 @@ impl Ascii {
             self.halo = gpu.texture("halo", halo, HALO_FORMAT, HALO_USAGE);
         }
         self.settings = settings.clone();
+        self.ink = ink(settings.color);
         self.size = size;
         self.scale = scale;
         self.cells_dirty = true;
@@ -449,7 +467,8 @@ impl Ascii {
         let src = Self::source_texture(gpu, frame, None);
         self.old = gpu.texture("old", self.grid, wgpu::TextureFormat::Rgba8Unorm, CELL_USAGE);
         let look = look::analyze(frame);
-        let u = self.uniforms_for([frame.width, frame.height], frame.turns.into(), &look, None);
+        let mut u = self.uniforms_for([frame.width, frame.height], frame.turns.into(), &look, None);
+        u.ink = [0.0; 4]; // it starts in its own colors
         gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         self.encode_cells(gpu, &mut enc, &src, &self.old);
@@ -496,6 +515,7 @@ impl Ascii {
             detail: if auto { DETAIL } else { 0.0 },
             pad: [look.pad[0], look.pad[1], look.pad[2], 0.0],
             feather: view.feather,
+            ink: self.ink,
             fill: if auto { FILL } else { 0.0 },
             _align: [0.0; 3],
         }
@@ -691,6 +711,24 @@ mod tests {
         });
         assert_eq!(left_ink, 0, "black source = blank cells");
         assert!(right_red > 500, "red source = red glyphs, got {right_red} red px");
+    }
+
+    #[test]
+    fn a_color_theme_replaces_every_hue_and_keeps_the_density() {
+        let gpu = Gpu::new();
+        let render = |color| {
+            let mut ascii = Ascii::new(&gpu, &Settings { color, ..Settings::default() }, [320, 200], 1.0).unwrap();
+            // Red to blue across, black at the bottom.
+            let data = (0..64 * 64u32).flat_map(|i| if i / 64 > 40 { [0, 0, 0, 255] } else { [255 - i as u8 % 64 * 4, 0, i as u8 % 64 * 4, 255] }).collect();
+            ascii.upload(&gpu, &Frame { width: 64, height: 64, bgra: false, turns: 0, data, time: 0.0 });
+            ascii.export(&gpu)
+        };
+        let (picture, amber) = (render(Color::Picture), render(Color::Amber));
+        let lit = |out: &[u8]| out.chunks(4).map(|p| p[..3].iter().any(|&c| c > 0)).collect::<Vec<_>>();
+        assert!(lit(&amber).iter().filter(|l| **l).count() > 1000);
+        assert_eq!(lit(&picture), lit(&amber), "same glyphs");
+        assert!(amber.chunks(4).all(|p| p[2] == 0 && p[0] >= p[1]), "all amber");
+        assert!(picture.chunks(4).any(|p| p[2] > 100), "the picture's own blue");
     }
 
     #[test]

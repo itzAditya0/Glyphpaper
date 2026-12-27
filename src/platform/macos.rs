@@ -61,6 +61,16 @@ pub fn raise_metal_layer(window: &Window) {
     }
 }
 
+/// Whether the Mac runs on battery now (false on one without).
+pub fn on_battery() -> bool {
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSGetTimeRemainingEstimate() -> f64;
+    }
+    // SAFETY: takes nothing and returns seconds left, -1 while estimating, or -2 on power.
+    unsafe { IOPSGetTimeRemainingEstimate() != -2.0 }
+}
+
 /// Any mouse button held right now, anywhere on screen.
 pub fn mouse_buttons_down() -> bool {
     NSEvent::pressedMouseButtons() != 0
