@@ -45,6 +45,8 @@ pub struct Settings {
 #[serde(default)]
 pub struct Prefs {
     pub pause_on_battery: bool,
+    /// The panel's settings section is folded away.
+    pub settings_hidden: bool,
 }
 
 impl Default for Settings {

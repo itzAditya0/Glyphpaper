@@ -459,6 +459,11 @@ impl App {
                         None => Ok(()),
                     }
                 }
+                Action::HideSettings(hidden) => {
+                    self.store.prefs.settings_hidden = hidden;
+                    self.store.save_prefs();
+                    Ok(())
+                }
                 Action::Login(on) => platform::set_login_item(on),
                 Action::Saver(on) if self.saver_job.is_none() => {
                     let dir = self.store.dir().to_owned();

@@ -2,6 +2,10 @@
 
 What changed for people using Glyphpaper. Full notes and downloads are on the [releases page](https://github.com/itzAditya0/Glyphpaper/releases).
 
+## Not released yet
+
+- Click **settings** in the panel to fold that section away. It stays that way until you open it again.
+
 ## 1.0.0 (2026-12-27)
 
 - Terminal commands: `glyphpaper set`, `add`, `next`, `pause`, `resume`, `stop` and `status`.

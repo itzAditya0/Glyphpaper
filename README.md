@@ -129,7 +129,7 @@ Everything lives in the menu-bar panel, which follows your macOS accent color.
 1. Click **@** in the menu bar. The panel also opens by itself the first time.
 2. If you have more than one display, pick its tab at the top.
 3. Drop a file on the preview, or click the preview to choose one.
-4. Adjust the settings below. The preview updates as you go.
+4. Adjust the settings below. The preview updates as you go. Click **settings** to fold them away or bring them back.
 5. Press **[ set ]** or Enter.
 
 Every file you set joins that display's **wallpapers** list. **+ add** (or dropping several files at once) adds more without changing what's on screen. Click a name to show it, **×** to remove it. With two or more, **change** picks how often the next one comes up: never, every 5 / 15 / 30 minutes, hourly, every 6 hours, daily, or a custom number of minutes, with **shuffle** for a random order.

@@ -45,6 +45,8 @@ pub enum Action {
     Rotation { id: String, mins: u32, shuffle: bool },
     Stop(String),
     Settings { id: String, settings: Settings },
+    /// Fold the panel's settings away, or show them.
+    HideSettings(bool),
     Login(bool),
     /// Make Glyphpaper the screen saver (installing or updating it), or put back the old one.
     Saver(bool),
@@ -560,77 +562,82 @@ impl Panel {
             ui.add_space(8.0);
 
             // settings
-            section(ui, "settings", accent);
-            let before = store.settings(&m.id);
-            let mut s = before.clone();
-            row(ui, "font", |ui| {
-                egui::ComboBox::from_id_salt("font")
-                    .selected_text(&s.font)
-                    .width(ui.available_width())
-                    .height(260.0)
-                    .show_ui(ui, |ui| {
-                        for f in &self.fonts {
-                            ui.selectable_value(&mut s.font, f.clone(), f);
+            let hidden = store.prefs.settings_hidden;
+            if section(ui, "settings", accent, hidden) {
+                actions.push(Action::HideSettings(!hidden));
+            }
+            if !hidden {
+                let before = store.settings(&m.id);
+                let mut s = before.clone();
+                row(ui, "font", |ui| {
+                    egui::ComboBox::from_id_salt("font")
+                        .selected_text(&s.font)
+                        .width(ui.available_width())
+                        .height(260.0)
+                        .show_ui(ui, |ui| {
+                            for f in &self.fonts {
+                                ui.selectable_value(&mut s.font, f.clone(), f);
+                            }
+                        });
+                });
+                row(ui, "size", |ui| block_slider(ui, &mut s.font_size, 6.0..=24.0, accent, |v| format!("{v:.0} pt")));
+                row(ui, "contrast", |ui| block_slider(ui, &mut s.contrast, 0.5..=2.5, accent, |v| format!("{v:.2}")));
+                row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
+                row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
+                row(ui, "shape", |ui| {
+                    for (shape, name) in [(Shape::Auto, "auto"), (Shape::Fill, "fill"), (Shape::Fit, "fit")] {
+                        if ui.add(egui::Button::selectable(s.shape == shape, name)).clicked() {
+                            s.shape = shape;
                         }
-                    });
-            });
-            row(ui, "size", |ui| block_slider(ui, &mut s.font_size, 6.0..=24.0, accent, |v| format!("{v:.0} pt")));
-            row(ui, "contrast", |ui| block_slider(ui, &mut s.contrast, 0.5..=2.5, accent, |v| format!("{v:.2}")));
-            row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
-            row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
-            row(ui, "shape", |ui| {
-                for (shape, name) in [(Shape::Auto, "auto"), (Shape::Fill, "fill"), (Shape::Fit, "fit")] {
-                    if ui.add(egui::Button::selectable(s.shape == shape, name)).clicked() {
-                        s.shape = shape;
-                    }
-                }
-            });
-            row(ui, "tone", |ui| {
-                if ui.add(egui::Button::selectable(s.auto, "auto")).clicked() {
-                    s.auto = true;
-                }
-                if ui.add(egui::Button::selectable(!s.auto, "manual")).clicked() {
-                    s.auto = false;
-                }
-            });
-            row(ui, "color", |ui| {
-                let name = |c| COLORS.iter().find(|x| x.0 == c).map_or("", |x| x.1);
-                egui::ComboBox::from_id_salt("color").selected_text(name(s.color)).width(ui.available_width()).show_ui(ui, |ui| {
-                    for &(color, name) in COLORS {
-                        ui.selectable_value(&mut s.color, color, name);
                     }
                 });
-            });
-            row(ui, "glow", |ui| {
-                if ui.add(egui::Button::selectable(!s.crt, "off")).clicked() {
-                    s.crt = false;
+                row(ui, "tone", |ui| {
+                    if ui.add(egui::Button::selectable(s.auto, "auto")).clicked() {
+                        s.auto = true;
+                    }
+                    if ui.add(egui::Button::selectable(!s.auto, "manual")).clicked() {
+                        s.auto = false;
+                    }
+                });
+                row(ui, "color", |ui| {
+                    let name = |c| COLORS.iter().find(|x| x.0 == c).map_or("", |x| x.1);
+                    egui::ComboBox::from_id_salt("color").selected_text(name(s.color)).width(ui.available_width()).show_ui(ui, |ui| {
+                        for &(color, name) in COLORS {
+                            ui.selectable_value(&mut s.color, color, name);
+                        }
+                    });
+                });
+                row(ui, "glow", |ui| {
+                    if ui.add(egui::Button::selectable(!s.crt, "off")).clicked() {
+                        s.crt = false;
+                    }
+                    if ui.add(egui::Button::selectable(s.crt, "crt")).clicked() {
+                        s.crt = true;
+                    }
+                });
+                s.font_size = s.font_size.round();
+                if s != before {
+                    actions.push(Action::Settings { id: m.id.clone(), settings: s });
                 }
-                if ui.add(egui::Button::selectable(s.crt, "crt")).clicked() {
-                    s.crt = true;
-                }
-            });
-            s.font_size = s.font_size.round();
-            if s != before {
-                actions.push(Action::Settings { id: m.id.clone(), settings: s });
+                row(ui, "saver", |ui| {
+                    let enabled = self.saver != SaverState::Unavailable && !self.saver_busy;
+                    let on = matches!(self.saver, SaverState::On | SaverState::Outdated);
+                    let hover = "your wallpapers as the screen saver: each display shows its own";
+                    let off_button = ui.add_enabled(enabled, egui::Button::selectable(!on, "off"));
+                    let on_button = ui.add_enabled(enabled, egui::Button::selectable(on, "on"));
+                    if off_button.on_disabled_hover_text("needs Glyphpaper.app on an Apple silicon Mac").clicked() && on {
+                        actions.push(Action::Saver(false));
+                    }
+                    if on_button.on_hover_text(hover).clicked() && !on {
+                        actions.push(Action::Saver(true));
+                    }
+                    if self.saver_busy {
+                        ui.label(RichText::new("applying…").small().weak());
+                    } else if self.saver == SaverState::Outdated && ui.add(egui::Button::new("update").small()).clicked() {
+                        actions.push(Action::Saver(true));
+                    }
+                });
             }
-            row(ui, "saver", |ui| {
-                let enabled = self.saver != SaverState::Unavailable && !self.saver_busy;
-                let on = matches!(self.saver, SaverState::On | SaverState::Outdated);
-                let hover = "your wallpapers as the screen saver: each display shows its own";
-                let off_button = ui.add_enabled(enabled, egui::Button::selectable(!on, "off"));
-                let on_button = ui.add_enabled(enabled, egui::Button::selectable(on, "on"));
-                if off_button.on_disabled_hover_text("needs Glyphpaper.app on an Apple silicon Mac").clicked() && on {
-                    actions.push(Action::Saver(false));
-                }
-                if on_button.on_hover_text(hover).clicked() && !on {
-                    actions.push(Action::Saver(true));
-                }
-                if self.saver_busy {
-                    ui.label(RichText::new("applying…").small().weak());
-                } else if self.saver == SaverState::Outdated && ui.add(egui::Button::new("update").small()).clicked() {
-                    actions.push(Action::Saver(true));
-                }
-            });
             ui.add_space(12.0);
 
             // actions
@@ -750,12 +757,12 @@ fn file_line(ui: &mut egui::Ui, accent: Color32, name: &str, path: Option<String
     );
 }
 
-fn section(ui: &mut egui::Ui, title: &str, accent: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(">").color(accent));
-        ui.label(RichText::new(title).strong());
-    });
+/// A heading that folds its section away. Returns whether it was clicked.
+fn section(ui: &mut egui::Ui, title: &str, accent: Color32, hidden: bool) -> bool {
+    let mark = RichText::new(if hidden { ">" } else { "▾" }).color(accent);
+    let button = ui.add(egui::Button::new((mark, RichText::new(title).strong())).gap(ui.spacing().item_spacing.x).frame(false));
     ui.add_space(2.0);
+    button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if hidden { "show" } else { "hide" }).clicked()
 }
 
 fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
