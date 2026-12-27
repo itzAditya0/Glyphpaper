@@ -73,7 +73,7 @@ glyphpaper status            # your displays and what they show
 These act on every display. Add `--display 2` to `set`, `add`, `next` or `stop` for just one, numbered as in `status`. See `glyphpaper --help`.
 
 <p align="center">
-  <img src="docs/themes.gif" alt="glyphpaper set typed out in green, amber, white and full color, each printing a new wallpaper in that color" width="80%">
+  <img src="docs/themes.gif" alt="glyphpaper set typed out three times, printing a wallpaper in green, then amber, then the picture's own colors" width="80%">
 </p>
 
 ## What it does

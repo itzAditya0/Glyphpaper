@@ -114,7 +114,8 @@ fn tone(@builtin(global_invocation_id) id: vec3<u32>) {
     d = clamp(d, 0.0, 1.0) * step(0.004, leveled(raw.a));
     // Full-strength hue: glyph density already carries the brightness.
     let color = min(raw.rgb / max(max(raw.r, max(raw.g, raw.b)), 0.06), vec3<f32>(1.0));
-    textureStore(toned_out, here, vec4<f32>(mix(color, u.ink.rgb, u.ink.a), d));
+    // One color has no hue to tell shapes apart, so it also dims with the picture.
+    textureStore(toned_out, here, vec4<f32>(mix(color, u.ink.rgb * (0.1 + 0.9 * d * d), u.ink.a), d));
 }
 
 // ---------- ASCII pass ----------

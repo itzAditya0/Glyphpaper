@@ -50,7 +50,7 @@ Yes. `glyphpaper set cat.gif` shows a file, and `add`, `next`, `pause`, `resume`
 
 ### Can the text be one color, like an old terminal?
 
-Yes. Set **color** in the panel to green phosphor, amber, white or your macOS accent color. Turn on **glow** for the full CRT look.
+Yes. Set **color** in the panel to green phosphor, amber, white or your macOS accent color. Turn on **glow** for the full CRT look. Pictures with clear light and dark areas work best: a single color can't show two colors that are equally bright.
 
 ### How do I pause it?
 
