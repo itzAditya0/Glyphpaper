@@ -6,6 +6,7 @@ use crate::look::Shape;
 use crate::media::{self, Player};
 use crate::platform;
 use crate::store::{Color, Settings, Store};
+use egui::collapsing_header::CollapsingState;
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, RichText, Sense, Stroke, TextStyle, TextWrapMode, vec2};
 use egui_wgpu::wgpu;
 use egui_winit::winit::dpi::{LogicalSize, PhysicalPosition};
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 380.0;
 const MARGIN: f32 = 18.0;
+/// What sits below the settings: launch at login, the buttons, and quit.
+const FOOTER: f32 = 82.0;
 /// The preview is ~340 pt wide; decoding more than this would be wasted.
 const PREVIEW_SIDE: u32 = 640;
 /// Tallest the preview card gets; a portrait display would otherwise push the buttons off screen.
@@ -89,6 +92,8 @@ pub struct Panel {
     closing: bool,
     /// Logical height the content wants; the window follows it.
     content_h: f32,
+    /// The settings are opening or closing.
+    folding: bool,
     /// Playback is held (from the menu, the command or on battery).
     pub paused: bool,
     /// Files dropped since the last frame: one previews, several go straight to the list.
@@ -154,6 +159,7 @@ impl Panel {
             close: false,
             closing: false,
             content_h: 0.0,
+            folding: false,
             paused: false,
             dropped: vec![],
             custom_rotation: false,
@@ -178,7 +184,9 @@ impl Panel {
         self.accent = Color32::from_rgb(r, g, b);
         apply_theme(&self.ctx, self.accent);
         self.login = platform::login_item_enabled();
-        self.saver = install::state();
+        if !self.saver_busy {
+            self.saver = install::state();
+        }
         if let Some(rect) = anchor {
             let w = self.window.outer_size().width as f64;
             let x = rect.position.x + rect.size.width as f64 / 2.0 - w / 2.0;
@@ -206,13 +214,9 @@ impl Panel {
         self.window.request_redraw();
     }
 
-    pub fn on_event(&mut self, gpu: &Gpu, event: &WindowEvent) {
+    pub fn on_event(&mut self, event: &WindowEvent) {
         let response = self.state.on_window_event(&self.window, event);
         match event {
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                let size = self.window.inner_size();
-                self.config = gpu.configure(&self.surface, [size.width, size.height], true);
-            }
             // Pressing in Finder to drag a file here also takes focus: wait for the button.
             WindowEvent::Focused(focused) => {
                 self.closing = !focused;
@@ -265,10 +269,26 @@ impl Panel {
             (1, _) => self.choose(dropped.into_iter().next().unwrap()),
             (_, Some(id)) => actions.push(Action::Add { id: id.clone(), paths: dropped }),
         }
-        let raw = self.state.take_egui_input(&self.window);
+        // As tall as the screen, so the window can change height without a new surface.
+        let mut size = self.window.inner_size();
+        size.height = self.window.current_monitor().map_or(size.height, |m| m.size().height.max(size.height));
+        if [size.width, size.height] != [self.config.width, self.config.height] {
+            self.config = gpu.configure(&self.surface, [size.width, size.height], true);
+        }
+        let mut raw = self.state.take_egui_input(&self.window);
+        if self.folding {
+            // The window grows after this frame is laid out: don't clip to its height now.
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, size.height as f32 / ppp)));
+        }
         let ctx = self.ctx.clone();
         let mut output = ctx.run_ui(raw, |ui| self.ui(ui, monitors, store, &mut actions));
         self.state.handle_platform_output(&self.window, output.platform_output);
+
+        let height = self.window.inner_size().to_logical::<f32>(self.window.scale_factor()).height;
+        if (self.content_h - height).abs() >= 1.0 {
+            let _ = self.window.request_inner_size(LogicalSize::new(WIDTH, self.content_h));
+            self.window.request_redraw();
+        }
 
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         for (id, deltas) in &output.textures_delta.set {
@@ -310,12 +330,6 @@ impl Panel {
         if std::mem::take(&mut self.close) {
             self.hide();
         }
-        let height = self.window.inner_size().to_logical::<f32>(self.window.scale_factor()).height;
-        if (self.content_h - height).abs() > 1.0 {
-            let _ = self.window.request_inner_size(LogicalSize::new(WIDTH, self.content_h));
-            self.window.request_redraw();
-        }
-
         let now = Instant::now();
         let egui_due = output
             .viewport_output
@@ -394,15 +408,11 @@ impl Panel {
 
     fn ui(&mut self, ui: &mut egui::Ui, monitors: &[MonitorInfo], store: &Store, actions: &mut Vec<Action>) {
         let accent = self.accent;
-        let full = ui.max_rect();
-        // A light tint over the blur keeps text readable on bright wallpapers.
-        ui.painter().rect(
-            full.shrink(0.5),
-            14.0,
-            Color32::from_black_alpha(90),
-            Stroke::new(1.0, Color32::from_white_alpha(28)),
-            egui::StrokeKind::Inside,
-        );
+        let mut full = ui.max_rect();
+        let background = ui.painter().add(egui::Shape::Noop);
+        // Lay out for the room on the screen, not the window's current height, which follows.
+        full.set_height(platform::room_below(&self.window).min(4000.0));
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(full));
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.close = true;
         }
@@ -563,81 +573,90 @@ impl Panel {
 
             // settings
             let hidden = store.prefs.settings_hidden;
-            if section(ui, "settings", accent, hidden) {
+            let clicked = section(ui, "settings", accent, hidden);
+            if clicked {
                 actions.push(Action::HideSettings(!hidden));
             }
-            if !hidden {
-                let before = store.settings(&m.id);
-                let mut s = before.clone();
-                row(ui, "font", |ui| {
-                    egui::ComboBox::from_id_salt("font")
-                        .selected_text(&s.font)
-                        .width(ui.available_width())
-                        .height(260.0)
-                        .show_ui(ui, |ui| {
-                            for f in &self.fonts {
-                                ui.selectable_value(&mut s.font, f.clone(), f);
+            let mut fold = CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id("settings"), !hidden);
+            fold.set_open(!hidden);
+            let shown = fold.openness(ui.ctx());
+            self.folding = clicked || (shown > 0.0 && shown < 1.0);
+            fold.show_body_unindented(ui, |ui| {
+                ui.set_opacity(shown);
+                let room = ui.available_height() - FOOTER;
+                egui::ScrollArea::vertical().id_salt("settings").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                    let before = store.settings(&m.id);
+                    let mut s = before.clone();
+                    row(ui, "font", |ui| {
+                        egui::ComboBox::from_id_salt("font")
+                            .selected_text(&s.font)
+                            .width(ui.available_width())
+                            .height(260.0)
+                            .show_ui(ui, |ui| {
+                                for f in &self.fonts {
+                                    ui.selectable_value(&mut s.font, f.clone(), f);
+                                }
+                            });
+                    });
+                    row(ui, "size", |ui| block_slider(ui, &mut s.font_size, 6.0..=24.0, accent, |v| format!("{v:.0} pt")));
+                    row(ui, "contrast", |ui| block_slider(ui, &mut s.contrast, 0.5..=2.5, accent, |v| format!("{v:.2}")));
+                    row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
+                    row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
+                    row(ui, "shape", |ui| {
+                        for (shape, name) in [(Shape::Auto, "auto"), (Shape::Fill, "fill"), (Shape::Fit, "fit")] {
+                            if ui.add(egui::Button::selectable(s.shape == shape, name)).clicked() {
+                                s.shape = shape;
+                            }
+                        }
+                    });
+                    row(ui, "tone", |ui| {
+                        if ui.add(egui::Button::selectable(s.auto, "auto")).clicked() {
+                            s.auto = true;
+                        }
+                        if ui.add(egui::Button::selectable(!s.auto, "manual")).clicked() {
+                            s.auto = false;
+                        }
+                    });
+                    row(ui, "color", |ui| {
+                        let name = |c| COLORS.iter().find(|x| x.0 == c).map_or("", |x| x.1);
+                        egui::ComboBox::from_id_salt("color").selected_text(name(s.color)).width(ui.available_width()).show_ui(ui, |ui| {
+                            for &(color, name) in COLORS {
+                                ui.selectable_value(&mut s.color, color, name);
                             }
                         });
-                });
-                row(ui, "size", |ui| block_slider(ui, &mut s.font_size, 6.0..=24.0, accent, |v| format!("{v:.0} pt")));
-                row(ui, "contrast", |ui| block_slider(ui, &mut s.contrast, 0.5..=2.5, accent, |v| format!("{v:.2}")));
-                row(ui, "bright", |ui| block_slider(ui, &mut s.brightness, -0.5..=0.5, accent, |v| format!("{v:+.2}")));
-                row(ui, "speed", |ui| block_slider(ui, &mut s.transition_secs, 0.5..=6.0, accent, |v| format!("{v:.1} s")));
-                row(ui, "shape", |ui| {
-                    for (shape, name) in [(Shape::Auto, "auto"), (Shape::Fill, "fill"), (Shape::Fit, "fit")] {
-                        if ui.add(egui::Button::selectable(s.shape == shape, name)).clicked() {
-                            s.shape = shape;
+                    });
+                    row(ui, "glow", |ui| {
+                        if ui.add(egui::Button::selectable(!s.crt, "off")).clicked() {
+                            s.crt = false;
                         }
+                        if ui.add(egui::Button::selectable(s.crt, "crt")).clicked() {
+                            s.crt = true;
+                        }
+                    });
+                    s.font_size = s.font_size.round();
+                    if s != before {
+                        actions.push(Action::Settings { id: m.id.clone(), settings: s });
                     }
-                });
-                row(ui, "tone", |ui| {
-                    if ui.add(egui::Button::selectable(s.auto, "auto")).clicked() {
-                        s.auto = true;
-                    }
-                    if ui.add(egui::Button::selectable(!s.auto, "manual")).clicked() {
-                        s.auto = false;
-                    }
-                });
-                row(ui, "color", |ui| {
-                    let name = |c| COLORS.iter().find(|x| x.0 == c).map_or("", |x| x.1);
-                    egui::ComboBox::from_id_salt("color").selected_text(name(s.color)).width(ui.available_width()).show_ui(ui, |ui| {
-                        for &(color, name) in COLORS {
-                            ui.selectable_value(&mut s.color, color, name);
+                    row(ui, "saver", |ui| {
+                        let enabled = self.saver != SaverState::Unavailable && !self.saver_busy;
+                        let on = matches!(self.saver, SaverState::On | SaverState::Outdated);
+                        let hover = "your wallpapers as the screen saver: each display shows its own";
+                        let off_button = ui.add_enabled(enabled, egui::Button::selectable(!on, "off"));
+                        let on_button = ui.add_enabled(enabled, egui::Button::selectable(on, "on"));
+                        if off_button.on_disabled_hover_text("needs Glyphpaper.app on an Apple silicon Mac").clicked() && on {
+                            actions.push(Action::Saver(false));
+                        }
+                        if on_button.on_hover_text(hover).clicked() && !on {
+                            actions.push(Action::Saver(true));
+                        }
+                        if self.saver_busy {
+                            ui.label(RichText::new("applying…").small().weak());
+                        } else if self.saver == SaverState::Outdated && ui.add(egui::Button::new("update").small()).clicked() {
+                            actions.push(Action::Saver(true));
                         }
                     });
                 });
-                row(ui, "glow", |ui| {
-                    if ui.add(egui::Button::selectable(!s.crt, "off")).clicked() {
-                        s.crt = false;
-                    }
-                    if ui.add(egui::Button::selectable(s.crt, "crt")).clicked() {
-                        s.crt = true;
-                    }
-                });
-                s.font_size = s.font_size.round();
-                if s != before {
-                    actions.push(Action::Settings { id: m.id.clone(), settings: s });
-                }
-                row(ui, "saver", |ui| {
-                    let enabled = self.saver != SaverState::Unavailable && !self.saver_busy;
-                    let on = matches!(self.saver, SaverState::On | SaverState::Outdated);
-                    let hover = "your wallpapers as the screen saver: each display shows its own";
-                    let off_button = ui.add_enabled(enabled, egui::Button::selectable(!on, "off"));
-                    let on_button = ui.add_enabled(enabled, egui::Button::selectable(on, "on"));
-                    if off_button.on_disabled_hover_text("needs Glyphpaper.app on an Apple silicon Mac").clicked() && on {
-                        actions.push(Action::Saver(false));
-                    }
-                    if on_button.on_hover_text(hover).clicked() && !on {
-                        actions.push(Action::Saver(true));
-                    }
-                    if self.saver_busy {
-                        ui.label(RichText::new("applying…").small().weak());
-                    } else if self.saver == SaverState::Outdated && ui.add(egui::Button::new("update").small()).clicked() {
-                        actions.push(Action::Saver(true));
-                    }
-                });
-            }
+            });
             ui.add_space(12.0);
 
             // actions
@@ -675,6 +694,18 @@ impl Panel {
             });
         });
         self.content_h = frame.response.rect.height().ceil();
+        full.set_height(self.content_h);
+        // A light tint over the blur keeps text readable on bright wallpapers.
+        ui.painter().set(
+            background,
+            egui::epaint::RectShape::new(
+                full.shrink(0.5),
+                14.0,
+                Color32::from_black_alpha(90),
+                Stroke::new(1.0, Color32::from_white_alpha(28)),
+                egui::StrokeKind::Inside,
+            ),
+        );
     }
 }
 
@@ -850,6 +881,7 @@ fn apply_theme(ctx: &egui::Context, accent: Color32) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.visuals = v.clone();
+        style.animation_time = 0.22;
         style.spacing.item_spacing = vec2(8.0, 7.0);
         style.spacing.button_padding = vec2(10.0, 4.0);
         // Never let text grow a row past the fixed-width window; cut it instead.

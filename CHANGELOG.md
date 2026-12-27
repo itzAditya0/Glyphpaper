@@ -5,6 +5,8 @@ What changed for people using Glyphpaper. Full notes and downloads are on the [r
 ## Not released yet
 
 - Click **settings** in the panel to fold that section away. It stays that way until you open it again.
+- **saver** shows your choice as soon as you click. It used to keep the old one lit for the few seconds macOS takes to switch.
+- The panel no longer runs off the bottom of the screen when the wallpaper list is long: the settings scroll instead.
 
 ## 1.0.0 (2026-12-27)
 
