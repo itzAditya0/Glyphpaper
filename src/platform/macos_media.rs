@@ -1,7 +1,7 @@
 //! macOS decoders: ImageIO for stills/GIFs (incl. HEIC + EXIF rotation), AVFoundation for video.
 #![allow(unsafe_code)]
 
-use crate::media::Frame;
+use crate::media::{Frame, retry_wait};
 use objc2_core_media::CMSampleBuffer;
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVMediaTypeVideo, AVURLAsset,
@@ -114,23 +114,34 @@ fn draw_rgba(image: &CGImage) -> Option<Frame> {
 }
 
 /// Decodes on its own thread, looping forever with ever-increasing `time`; stops when `rx` drops.
-/// Frames are scaled down to fit `max_side`.
+/// Frames are scaled down to fit `max_side`. A video that has played is tried again when reading
+/// it fails; one that never did ends at once.
 pub fn spawn_video(path: &Path, max_side: u32) -> Receiver<Frame> {
     let (tx, rx) = sync_channel(3);
     let path: PathBuf = path.to_owned();
     std::thread::Builder::new()
         .name("glyphpaper-video".into())
         .spawn(move || {
-            let mut offset = 0.0;
+            let (mut offset, mut played, mut tries) = (0.0, false, 0);
             loop {
+                let mut got = false;
                 // Each pass allocates a fresh asset + reader; drain them before the next loop.
-                let mut send = |f: Frame| tx.send(f).is_ok();
-                match objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, max_side, &mut send)) {
+                let mut send = |f: Frame| {
+                    got = true;
+                    tx.send(f).is_ok()
+                };
+                let pass = objc2::rc::autoreleasepool(|_| decode_pass(&path, offset, max_side, &mut send));
+                if got {
+                    (played, tries) = (true, 0);
+                }
+                match pass {
                     Ok(Some(duration)) if duration > 0.0 => offset += duration,
                     Ok(_) => return, // receiver gone, or a zero-length file
                     Err(e) => {
                         eprintln!("glyphpaper: video {}: {e}", path.display());
-                        return;
+                        let Some(wait) = retry_wait(tries).filter(|_| played) else { return };
+                        tries += 1;
+                        std::thread::sleep(wait);
                     }
                 }
             }
@@ -256,6 +267,28 @@ mod tests {
         // macOS's own light/dark wallpaper holds two images; showing both in turn would flash.
         let frames = decode_image(Path::new("/System/Library/Desktop Pictures/Sonoma.heic"), 256).unwrap();
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn a_video_plays_on_after_a_brief_read_failure() {
+        let clip = std::env::temp_dir().join(format!("glyphpaper-retry-{}.mp4", std::process::id()));
+        let away = clip.with_extension("away");
+        std::fs::write(&clip, include_bytes!("test-clip.mp4")).unwrap();
+        let rx = spawn_video(&clip, 64);
+        let mut last = rx.recv().unwrap().time;
+        // Gone when the loop reopens it; the frames already read still arrive.
+        std::fs::rename(&clip, &away).unwrap();
+        while let Ok(f) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            last = f.time;
+        }
+        std::fs::rename(&away, &clip).unwrap();
+        let next = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("plays again").time;
+        assert!(next > last, "time goes on: {next} after {last}");
+        drop(rx);
+        // One that never played ends at once, so setting a broken file says so.
+        std::fs::write(&clip, b"not a video").unwrap();
+        assert!(spawn_video(&clip, 64).recv_timeout(std::time::Duration::from_millis(900)).is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Disconnected));
+        std::fs::remove_file(clip).unwrap();
     }
 
     #[test]

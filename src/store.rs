@@ -5,6 +5,7 @@ use crate::platform::Display;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -92,7 +93,7 @@ pub struct Entry {
     pub original_wallpaper: Option<PathBuf>,
     /// Our copy of `original_wallpaper`, in case the user moves or deletes theirs.
     pub original_copy: Option<PathBuf>,
-    /// The still we last set as the real wallpaper.
+    /// The still we last set as the real wallpaper; kept after Stop, as other Spaces may show it.
     pub still: Option<PathBuf>,
     /// Which physical monitor this is, to tell identical ones apart.
     pub monitor: Option<String>,
@@ -317,15 +318,35 @@ impl Store {
         found.cloned().map(Some).ok_or_else(|| "its file is gone".to_owned())
     }
 
-    /// macOS shows `restored` again: forget the takeover and delete what's no longer used.
-    pub fn finish_restore(&mut self, id: &str, restored: &Path) {
+    /// Remember the wallpaper we're about to replace, for Stop, with a copy of it. Kept after
+    /// Stop too: other Spaces get it back when they're next visited.
+    pub fn keep_original(&mut self, id: &str, shown: PathBuf) {
         let e = self.entry(id);
-        e.original_wallpaper = None;
-        let still = e.still.take();
-        // macOS now points at whichever file we restored, so that one stays.
-        let copy = e.original_copy.take_if(|c| c != restored);
-        self.remove_owned(still.as_deref());
-        self.remove_owned(copy.as_deref());
+        let known = e.original_wallpaper.as_ref() == Some(&shown) || e.original_copy.as_ref() == Some(&shown);
+        if known || self.is_still(&shown) {
+            return;
+        }
+        let copy = self.copy_original(id, &shown);
+        let e = self.entry(id);
+        let before = e.original_wallpaper.replace(shown);
+        let old = std::mem::replace(&mut e.original_copy, copy);
+        // If their file was gone, macOS may be showing our copy of it on some Space.
+        if before.is_some_and(|b| b.exists()) {
+            self.remove_owned(old.as_deref());
+        }
+    }
+
+    /// What a Space that shows `shown` should show instead, if that's a still of ours that's
+    /// out of date or from before Stop.
+    pub fn replacement(&self, id: &str, shown: &Path) -> Option<PathBuf> {
+        let e = self.screens.get(id).filter(|_| self.is_still(shown))?;
+        let target = if e.media.is_some() { e.still.clone() } else { self.restore_target(id).ok().flatten() };
+        target.filter(|t| t != shown && t.exists())
+    }
+
+    /// Where a file with the same contents already sits in this screen's list.
+    pub fn find(&self, id: &str, file: &Path) -> Option<usize> {
+        self.screens.get(id)?.playlist.iter().position(|i| same_contents(&i.path, file).unwrap_or(false))
     }
 
     /// Copy the wallpaper we're replacing into our folder; None if there's nothing to copy.
@@ -338,6 +359,23 @@ impl Store {
         let dest = self.dir.join(format!("original-{id}-{}.{ext}", stamp()));
         fs::create_dir_all(&self.dir).and_then(|_| fs::copy(src, &dest)).ok()?;
         Some(dest)
+    }
+}
+
+fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (a, b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (BufReader::with_capacity(1 << 20, a), BufReader::with_capacity(1 << 20, b));
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if n == 0 || x[..n] != y[..n] {
+            return Ok(x.is_empty() && y.is_empty());
+        }
+        a.consume(n);
+        b.consume(n);
     }
 }
 
@@ -480,37 +518,70 @@ mod tests {
     }
 
     #[test]
-    fn stop_restores_their_file_else_our_copy() {
+    fn stop_restores_their_file_else_our_copy_on_every_space() {
         let dir = std::env::temp_dir().join(format!("glyphpaper-stop-{}", stamp()));
         fs::create_dir_all(&dir).unwrap();
         let mut store = Store::load(dir.clone());
-        let theirs = dir.with_extension("theirs.png"); // outside our folder
-        let (copy, still, gone) = (dir.join("original-a.png"), dir.join("still-a.png"), dir.join("gone.png"));
-        for f in [&theirs, &copy, &still] {
+        let (theirs, other) = (dir.with_extension("theirs.png"), dir.with_extension("other.png")); // outside our folder
+        let (old, still) = (dir.join("still-a-1.png"), dir.join("still-a-2.png"));
+        for f in [&theirs, &other, &still] {
             fs::write(f, b"x").unwrap();
         }
+        assert_eq!(store.restore_target("a"), Ok(None), "nothing replaced yet");
+        store.keep_original("a", theirs.clone());
+        let copy = store.entry("a").original_copy.clone().unwrap();
         let e = store.entry("a");
-        (e.original_wallpaper, e.original_copy, e.still) = (Some(theirs.clone()), Some(copy.clone()), Some(still.clone()));
+        (e.media, e.still) = (Some(dir.join("m.gif")), Some(still.clone()));
 
-        // Their file is there: give it back; our copy and still are no longer needed.
+        // Live: a Space with an older still gets the new one; the user's own picture is left alone.
+        assert_eq!(store.replacement("a", &old), Some(still.clone()));
+        assert_eq!(store.replacement("a", &still), None);
+        assert_eq!(store.replacement("a", &other), None);
+
+        // Stopped: each Space with our still gets their file back, or our copy once that's gone.
+        store.entry("a").media = None;
         assert_eq!(store.restore_target("a"), Ok(Some(theirs.clone())));
-        store.finish_restore("a", &theirs);
-        assert!(theirs.exists() && !copy.exists() && !still.exists());
-        assert_eq!(store.restore_target("a"), Ok(None));
+        assert_eq!(store.replacement("a", &still), Some(theirs.clone()));
+        assert_eq!(store.replacement("a", &theirs), None);
+        fs::remove_file(&theirs).unwrap();
+        assert_eq!(store.replacement("a", &still), Some(copy.clone()));
 
-        // Their file moved: give back our copy, and keep it because macOS now shows it.
-        fs::write(&copy, b"x").unwrap();
-        let e = store.entry("a");
-        (e.original_wallpaper, e.original_copy) = (Some(gone.clone()), Some(copy.clone()));
+        // Set again: from our still or our copy, the original stays what it was...
+        store.keep_original("a", still.clone());
+        store.keep_original("a", copy.clone());
         assert_eq!(store.restore_target("a"), Ok(Some(copy.clone())));
-        store.finish_restore("a", &copy);
+        // ...and a wallpaper they picked since replaces it. macOS may still show the old copy.
+        store.keep_original("a", other.clone());
+        assert_eq!(store.restore_target("a"), Ok(Some(other.clone())));
         assert!(copy.exists());
 
         // Both gone: Stop has to say so.
-        let e = store.entry("a");
-        (e.original_wallpaper, e.original_copy) = (Some(gone), None);
+        let copy = store.entry("a").original_copy.take().unwrap();
+        fs::remove_file(copy).unwrap();
+        fs::remove_file(other).unwrap();
         assert!(store.restore_target("a").is_err());
-        let _ = fs::remove_file(theirs);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_already_in_the_list_is_found_by_its_contents() {
+        let dir = std::env::temp_dir().join(format!("glyphpaper-same-{}", stamp()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::load(dir.join("ours"));
+        let file = dir.join("cat.gif");
+        let big = vec![7u8; (1 << 20) + 5]; // longer than one read
+        fs::write(&file, &big).unwrap();
+        assert_eq!(store.find("a", &file), None);
+        let gone = Item { path: dir.join("gone.gif"), name: "cat.gif".into() };
+        let copy = Item { path: store.import_media("a", &file).unwrap(), name: "cat.gif".into() };
+        store.entry("a").playlist = vec![gone, copy];
+        assert_eq!(store.find("a", &file), Some(1));
+        assert_eq!(store.find("b", &file), None, "each display has its own list");
+        // Edited since, at the same size: a new wallpaper.
+        let mut edited = big;
+        *edited.last_mut().unwrap() = 8;
+        fs::write(&file, edited).unwrap();
+        assert_eq!(store.find("a", &file), None);
         let _ = fs::remove_dir_all(dir);
     }
 }

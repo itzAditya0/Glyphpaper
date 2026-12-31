@@ -74,7 +74,7 @@ The lock screen and Mission Control show a still ASCII frame of your wallpaper. 
 
 ### How do I get my old wallpaper back?
 
-Press **[ stop ]** on each display. Glyphpaper keeps a backup of your original wallpaper, so this works even if you've moved that file since.
+Press **[ stop ]** on each display. Glyphpaper keeps a backup of your original wallpaper, so this works even if you've moved that file since. If you use several Spaces, the others change back when you next visit them while Glyphpaper is running.
 
 ## Performance
 
@@ -104,7 +104,7 @@ Homebrew closes Glyphpaper before upgrading; type `glyphpaper` to start it again
 
 ### How do I uninstall?
 
-Press **[ stop ]** on each display, set **saver** to **off** if you used it, turn off **launch at login**, then **quit**. Then:
+Press **[ stop ]** on each display (with several Spaces, then visit each for a few seconds), set **saver** to **off** if you used it, turn off **launch at login**, then **quit**. Then:
 
 ```sh
 brew uninstall --cask --zap glyphpaper

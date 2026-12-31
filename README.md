@@ -215,7 +215,7 @@ cargo run                    # run without bundling (launch at login is unavaila
 <br>
 
 - The lock screen and login window show the still frame, not the animation. macOS doesn't allow more.
-- The still frame is set on the current Space only. The live window itself shows on every Space.
+- The still frame is set on the Space you're on. The live window itself shows on every Space. **[ stop ]** restores that Space at once, and any other that shows a Glyphpaper still when you next visit it with the app running.
 - If your current wallpaper is an aerial (moving) one, or anything else Glyphpaper can't read, the first transition starts from black.
 - Launch at login works only for `Glyphpaper.app`, not `cargo run`.
 </details>
@@ -224,7 +224,7 @@ cargo run                    # run without bundling (launch at login is unavaila
 <summary><b>Uninstall</b></summary>
 <br>
 
-1. Press **[ stop ]** on each display to get your wallpapers back.
+1. Press **[ stop ]** on each display to get your wallpapers back. If you use several Spaces, visit each for a few seconds before you quit.
 2. If you made Glyphpaper the screen saver, set **saver** to **off** to get your old one back.
 3. Turn off **launch at login**, then **quit**.
 4. Installed with Homebrew: `brew uninstall --cask glyphpaper`. Add `--zap` to also remove everything Glyphpaper stored (settings, its copies of your media, the exported stills, the backup of your original wallpaper and the installed screen saver) and its preferences.
