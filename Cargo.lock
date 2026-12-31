@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "glyphpaper"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bytemuck",
  "egui",

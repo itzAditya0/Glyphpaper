@@ -2,7 +2,7 @@
 
 What changed for people using Glyphpaper. Full notes and downloads are on the [releases page](https://github.com/itzAditya0/Glyphpaper/releases).
 
-## Not released yet
+## 1.0.2 (2026-12-31)
 
 - A video no longer freezes for good when macOS briefly can't read it, and a wallpaper that won't open when a display comes back is tried again instead of being turned off.
 - **[ stop ]** gives your original wallpaper back on your other Spaces too, when you next visit them.
