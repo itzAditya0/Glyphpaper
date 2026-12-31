@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glyphpaper: live ASCII-art wallpapers for macOS (prototype)</title>
+<!-- Throwaway prototype. Serve the repo root (see README.md): it loads /src/ascii.wgsl. -->
+<style>
+:root {
+  --paper: #f7fbf7; --bar: #dff1e4; --ink: #14251b; --ribbon: #a8127a; --hole: #b9cdbf;
+  --cw: 9px; --ch: 19px;      /* one character cell; main.js snaps these to whole device pixels */
+  --k: 6;                     /* headline letters are this many cells wide */
+  --m: 6;                     /* side margin, cells */
+  --screen: #cfe9dc;          /* a text's color once the page is set */
+}
+* { box-sizing: border-box; margin: 0; }
+html { background: var(--paper); color: var(--ink); -webkit-text-size-adjust: 100%; }
+html.live { background: #000; }
+body {
+  font: calc(var(--cw) / .6)/var(--ch) "PT Mono", Menlo, Consolas, monospace;
+  font-variant-ligatures: none; font-kerning: none;
+  padding: 0 calc(var(--m) * var(--cw));
+  background:
+    radial-gradient(circle at 50% 50%, #fff 0 4px, var(--hole) 4.5px 5px, transparent 5.5px) 0 0 / calc(4 * var(--cw)) calc(2 * var(--ch)) repeat-y,
+    radial-gradient(circle at 50% 50%, #fff 0 4px, var(--hole) 4.5px 5px, transparent 5.5px) 100% 0 / calc(4 * var(--cw)) calc(2 * var(--ch)) repeat-y,
+    linear-gradient(90deg, var(--paper) calc(4 * var(--cw)), transparent 0 calc(100% - 4 * var(--cw)), var(--paper) 0),
+    repeating-linear-gradient(var(--paper) 0 calc(3 * var(--ch)), var(--bar) 0 calc(6 * var(--ch)));
+}
+header {
+  position: fixed; z-index: 1; inset: 0 0 auto; height: calc(3 * var(--ch));
+  padding: var(--ch) calc(var(--m) * var(--cw)) 0; display: flex; justify-content: space-between; align-items: flex-start;
+  background: var(--paper);
+}
+main { padding-top: calc(5 * var(--ch)); }
+a, button { font: inherit; color: var(--ribbon); --screen: #ff8cf0; }
+button { appearance: none; border: 0; padding: 0; background: none; cursor: pointer; white-space: pre; }
+:is(a, button):hover { background: var(--ink); color: var(--paper); text-decoration: none; }
+:focus-visible { outline: 2px solid var(--ribbon); outline-offset: 2px; }
+.name { font-weight: bold; --screen: #ffffff; }
+.big {
+  font-weight: bold; letter-spacing: 0; white-space: pre-line;
+  font-size: calc(var(--k) * var(--cw) / .6);
+  line-height: round(up, calc(var(--k) * var(--cw) / .6), var(--ch));
+}
+.top { display: grid; grid-template-columns: calc(40 * var(--cw)) minmax(0, 1fr); column-gap: calc(4 * var(--cw)); margin-top: calc(2 * var(--ch)); }
+.top p { max-width: calc(46 * var(--cw)); margin-bottom: var(--ch); }
+.top code { font: inherit; --screen: #7fe9f2; }
+video { display: block; width: 100%; height: calc(26 * var(--ch)); object-fit: cover; object-position: 50% 20%; }
+hr { border: 0; height: var(--ch); margin: calc(3 * var(--ch)) 0 calc(2 * var(--ch)); background: linear-gradient(var(--ink), var(--ink)) 50% 50% / 100% 1px no-repeat; }
+dl { display: grid; grid-template-columns: calc(34 * var(--cw)) 1fr; row-gap: calc(2 * var(--ch)); }
+dt { --k: 4; }
+dd { max-width: calc(52 * var(--cw)); padding-top: var(--ch); }
+footer { padding: 0 0 calc(4 * var(--ch)); }
+canvas { position: fixed; z-index: 2; left: 0; top: 0; pointer-events: none; display: none; }
+#stats { position: fixed; z-index: 3; left: 0; bottom: 0; padding: 0 var(--cw); background: #000; color: #8aa; pointer-events: none; }
+#no-gpu { color: var(--ribbon); }
+@media (max-width: 1000px) {
+  :root { --m: 4; }
+  .top, dl { grid-template-columns: minmax(0, 1fr); row-gap: calc(2 * var(--ch)); }
+  dd { padding-top: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <span class="name">@ glyphpaper</span>
+  <button class="toggle" type="button" aria-pressed="false" data-off="[ set ]" data-on="[ stop ]">[ set ]</button>
+</header>
+<main>
+  <h1 class="big">Your wallpaper,
+typed out in
+living characters.</h1>
+  <div class="top">
+    <div>
+      <p>Glyphpaper turns any photo, GIF or video into live ASCII art on your Mac's desktop. It's free and open source.</p>
+      <p><code>brew install --cask<br>itzAditya0/tap/glyphpaper</code><br><button id="copy" type="button">[ copy ]</button></p>
+      <p>Press set and this page does what your desktop will. Then push it around.</p>
+      <p><button class="toggle" type="button" aria-pressed="false" data-off="[ set this page ]" data-on="[ stop ]">[ set this page ]</button></p>
+      <p id="no-gpu" hidden>This browser can't run the live version. Open the page in a current Chrome, Edge or Safari to try it.</p>
+    </div>
+    <video src="wallpaper.mp4" autoplay muted loop playsinline aria-label="A painted figure in white and orange turning against a dark background, with specks of color drifting past"></video>
+  </div>
+  <hr>
+  <dl>
+    <dt class="big">Decode</dt><dd>Every character scrambles, then locks onto the next picture.</dd>
+    <dt class="big">Print</dt><dd>Types the command, then prints your wallpaper row by row.</dd>
+    <dt class="big">Recolor</dt><dd>The picture's own colors, or all green, amber, white or your Mac's accent color.</dd>
+    <dt class="big">Rest</dt><dd>Drawing stops while the desktop is covered. A still photo uses no GPU once it's set.</dd>
+  </dl>
+  <hr>
+</main>
+<footer>For macOS 14 or later. <a href="https://github.com/itzAditya0/Glyphpaper">Source on GitHub</a></footer>
+<canvas aria-hidden="true"></canvas>
+<div id="stats" aria-hidden="true" hidden></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>
