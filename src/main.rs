@@ -12,6 +12,7 @@ use control::{Call, Pause, Request, Verb};
 use egui_winit::winit;
 use panel::{Action, MonitorInfo, Panel};
 use screens::Screen;
+use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +44,8 @@ struct App {
     pause: Pause,
     accent: [u8; 3],
     next_poll: Instant,
+    /// Displays whose wallpaper wouldn't open: when to try again, and how often it failed.
+    retry: BTreeMap<String, (Instant, u32)>,
     /// A screen saver change running on its own thread (it restarts WallpaperAgent).
     saver_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
@@ -118,6 +121,7 @@ fn main() {
         panel: None,
         tray: None,
         next_poll: Instant::now(),
+        retry: BTreeMap::new(),
         saver_job: None,
     };
     event_loop.run_app(&mut app).expect("event loop");
@@ -147,34 +151,53 @@ impl App {
     fn sync_screens(&mut self, el: &ActiveEventLoop) {
         let monitors = self.monitors(el);
         self.screens.retain(|s| monitors.iter().any(|(id, m)| *id == s.id && platform::native_id(m) == s.native));
+        // A display that comes back gets a fresh start.
+        self.retry.retain(|id, _| monitors.iter().any(|(m, _)| m == id));
         for (id, monitor) in &monitors {
             if let Some(screen) = self.screens.iter().find(|s| &s.id == id) {
                 screen.fit_to(monitor);
+                self.retry.remove(id);
                 continue;
             }
+            let tries = self.retry.get(id).map_or(0, |r| r.1);
+            if self.retry.get(id).is_some_and(|r| Instant::now() < r.0) {
+                continue;
+            }
+            let Some(wait) = media::retry_wait(tries) else { continue };
             let Some(entry) = self.store.screens.get(id) else { continue };
             let Some(media) = entry.media.clone() else { continue };
             let settings = entry.settings.clone();
             // No transition on restore: the real wallpaper already shows this picture.
             match media::Player::open(&media, media::MAX_SIDE).and_then(|p| Screen::new(el, &self.gpu, id, monitor, &settings, p)) {
-                Ok(screen) => self.screens.push(screen),
+                Ok(screen) => {
+                    self.screens.push(screen);
+                    if tries > 0
+                        && let Some(p) = &mut self.panel
+                    {
+                        p.error = None;
+                    }
+                }
                 Err(e) => {
-                    // Don't retry a broken file every poll; the still stays as the real wallpaper.
-                    self.store.entry(id).media = None;
-                    self.store.save();
+                    // The still stays as the real wallpaper meanwhile.
+                    self.retry.insert(id.clone(), (Instant::now() + wait, tries + 1));
                     self.report(format!("couldn't bring back the live wallpaper: {e}"));
                 }
             }
         }
     }
 
-    /// Copy the user's files in and add them to the screen's list; returns their indices.
+    /// Copy the user's files in and add them to the screen's list, unless they're there already;
+    /// returns their indices.
     /// If some can't be used, also the last one's reason; the rest still get added.
     fn import(&mut self, id: &str, files: &[Item]) -> (Vec<usize>, Result<(), String>) {
         let (mut added, mut result) = (vec![], Ok(()));
         for Item { path, name } in files {
             if !media::is_supported(path) {
                 result = Err(format!("can't use {name}: pick a photo, video or gif"));
+                continue;
+            }
+            if let Some(i) = self.store.find(id, path) {
+                added.push(i);
                 continue;
             }
             match self.store.import_media(id, path) {
@@ -219,15 +242,8 @@ impl App {
             }
             screen.begin_transition(&self.gpu, &label, settings.transition_secs);
             self.screens.push(screen);
-            if self.store.entry(id).original_wallpaper.is_none()
-                && let Some(original) = current.filter(|p| !self.store.is_still(p))
-            {
-                let copy = self.store.copy_original(id, &original);
-                let entry = self.store.entry(id);
-                entry.original_wallpaper = Some(original);
-                if let Some(old) = copy.and_then(|c| entry.original_copy.replace(c)) {
-                    self.store.remove_owned(Some(&old));
-                }
+            if let Some(original) = current {
+                self.store.keep_original(id, original);
             }
         }
         let entry = self.store.entry(id);
@@ -237,14 +253,17 @@ impl App {
         Ok(())
     }
 
-    /// Add files and show the first; one that won't open is dropped from the list again.
+    /// Add files and show the first; a new one that won't open is dropped from the list again.
     fn set(&mut self, el: &ActiveEventLoop, id: &str, files: &[Item], show: bool) -> Result<(), String> {
+        let had = self.store.entry(id).playlist.len();
         let (added, result) = self.import(id, files);
         if let Some(&first) = added.first().filter(|_| show) {
             self.show(el, id, first).inspect_err(|_| {
-                let item = self.store.entry(id).playlist.remove(first);
-                self.store.remove_owned(Some(&item.path));
-                self.store.save();
+                if first >= had {
+                    let item = self.store.entry(id).playlist.remove(first);
+                    self.store.remove_owned(Some(&item.path));
+                    self.store.save();
+                }
             })?;
         }
         result
@@ -334,6 +353,18 @@ impl App {
         }
     }
 
+    /// macOS sets a wallpaper on the current Space only. When you visit another one that still
+    /// has a still of ours, bring it up to date, or put the original back after Stop.
+    fn follow_spaces(&mut self, el: &ActiveEventLoop) {
+        for (id, monitor) in self.monitors(el) {
+            let native = platform::native_id(&monitor);
+            let target = platform::current_wallpaper(native).and_then(|shown| self.store.replacement(&id, &shown));
+            if let Some(Err(e)) = target.map(|t| platform::set_wallpaper(native, &t)) {
+                eprintln!("glyphpaper: wallpaper on this Space: {e}");
+            }
+        }
+    }
+
     /// Take a wallpaper off the list; if it's on screen, move to another (or stop).
     fn remove(&mut self, el: &ActiveEventLoop, id: &str, index: usize) -> Result<(), String> {
         let entry = self.store.entry(id);
@@ -389,9 +420,7 @@ impl App {
             None => Ok(()),
             Some(native) => self.store.restore_target(id).and_then(|target| {
                 let Some(target) = target else { return Ok(()) };
-                platform::set_wallpaper(native, &target)?;
-                self.store.finish_restore(id, &target);
-                Ok(())
+                platform::set_wallpaper(native, &target)
             }),
         };
         self.store.save();
@@ -605,6 +634,7 @@ impl ApplicationHandler<UserEvent> for App {
         if now >= self.next_poll {
             self.sync_screens(el);
             self.follow_system();
+            self.follow_spaces(el);
             self.next_poll = now + MONITOR_POLL;
         }
         if let Some(done) = self.saver_job.as_ref().and_then(|rx| rx.try_recv().ok()) {

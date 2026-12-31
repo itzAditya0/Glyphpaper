@@ -41,6 +41,12 @@ pub fn is_supported(path: &Path) -> bool {
 /// surface was lost, the decoder restarted a loop), not that we're a few frames late.
 const STALL: f64 = 0.25;
 
+/// How long to wait before trying a file again that failed `tries` times in a row (macOS can
+/// refuse one for a moment, say around sleep); None after about a minute: it's really broken.
+pub fn retry_wait(tries: u32) -> Option<Duration> {
+    (tries < 6).then(|| Duration::from_secs(1 << tries))
+}
+
 /// Pause-aware playback clock.
 struct Clock {
     base: Duration,
